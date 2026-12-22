@@ -57,10 +57,10 @@ function startBill(){quote(true,-1,true)}
 // SIRET et adresse sont obligatoires : on les demande sur place, sans perdre la facture.
 function askCompany(next){
  const d=state.details
- formBox('Il manque vos informations','<p>Votre facture est gardée en brouillon. Elle doit porter votre adresse et votre SIRET. Vous ne les saisissez qu’une fois.</p>'+input('Adresse professionnelle','address',d.address||'','text','required maxlength="200"')+input('SIRET (14 chiffres)','siret',d.siret||'','text','required inputmode="numeric" maxlength="20"'),'Enregistrer et continuer',async v=>{
+ formBox('Il manque vos informations','<p>Votre facture est gardée en brouillon. Elle doit porter votre adresse et votre SIRET. Vous ne les saisissez qu’une fois.</p>'+input('Adresse professionnelle','address',d.address||'','text','required maxlength="200"')+input('SIRET (14 chiffres)','siret',d.siret||'','text','required inputmode="numeric" maxlength="20"')+(Object.hasOwn(d,'regime')?'':'<label>Facturez-vous la TVA ?<select name="regime" required><option value="">Choisir</option><option value="tva">Oui, je la facture</option><option value="franchise">Non (franchise, art. 293 B)</option></select></label>'),'Enregistrer et continuer',async v=>{
   const siret=v.siret.replace(/\s/g,'')
   if(!/^\d{14}$/.test(siret)||!v.address.trim())return alert('Vérifiez l’adresse et le SIRET : il faut 14 chiffres.')
-  try{await storeSettings({...state.details,address:v.address.trim(),siret},()=>{dialog.close();next()})}
+  try{await storeSettings({...state.details,address:v.address.trim(),siret,...(v.regime?{regime:v.regime==='franchise'?'franchise':''}:{}),...(v.regime==='franchise'?{tax:'0'}:{})},()=>{dialog.close();next()})}
   catch{alert('Enregistrement impossible. Vérifiez la connexion.')}
  })
 }
@@ -157,7 +157,7 @@ function offerUndo(jobIndex,k,text){
  }
 }
 function preview(i){
- popup('Photo','<img style="max-width:100%;max-height:52vh" src="'+e(job.photos[i])+'">'+btn('Annoter une copie','sketch('+i+')','wide')+
+ popup('Photo','<img style="max-width:100%;max-height:52vh" '+fileSrc(job.photos[i])+'>'+btn('Annoter une copie','sketch('+i+')','wide')+
  btn('Remplacer la photo','photo('+i+')','link')+btn(icons[11]+'Supprimer la photo',"removeAttachment('photos',"+i+")",'link remove'))
 }
 const billsOf=(j,q)=>j.docs.filter(d=>d.invoice&&d.quote===q.uid)
@@ -531,14 +531,8 @@ function askBuyer(i,next){
   save(()=>Object.assign(jobs[i],abroad?{buyerAbroad:'oui',buyerSiren:''}:{buyerSiren:siren,buyerAbroad:''}),next)
  })
 }
-async function backup(){
- const r=await fetch(API+'/journal',{headers:{authorization:localStorage.ct}}).catch(()=>null)
- const registre=r?.ok?await r.json():null
- if(!registre&&!confirm('Hors ligne : le registre des encaissements ne sera pas inclus. Exporter quand même ?'))return
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({exporte:new Date().toISOString(),...state,registre})],{type:'application/json'}));a.download='Carneteo-'+dateKey()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)
-}
 // Deux appareils ont changé les paramètres : on réunit les deux sans rien retaper.
-const SETTING={address:'Adresse',siret:'SIRET',legal:'Forme juridique',register:'Immatriculation',vatNumber:'N° de TVA',insurance:'Assurance',iban:'IBAN',terms:'Conditions de règlement',mediator:'Médiateur',regime:'Régime de TVA',logo:'Logo',prices:'Prix',goal:'Objectif',tax:'TVA par défaut',remindMail:'E-mail de rappel',remindPush:'Notifications',remindBefore:'Délai de rappel'}
+const SETTING={address:'Adresse',siret:'SIRET',legal:'Forme juridique',register:'Immatriculation',vatNumber:'N° de TVA',insurance:'Assurance',iban:'IBAN',terms:'Conditions de règlement',mediator:'Médiateur',regime:'Régime de TVA',logo:'Logo',prices:'Prix',goal:'Objectif',tax:'TVA par défaut',remindMail:'E-mail de rappel',remindPush:'Notifications',remindBefore:'Délai de rappel',insuranceOff:'Décennale non concernée'}
 async function storeSettings(data,next,again=0){
  const base=state.details,r=await post('/settings',{details:data,version:state.settingsVersion||0}).catch(()=>null)
  if(r?.status===409&&again<3){
@@ -629,7 +623,7 @@ function deleteAccount(){
   ev.preventDefault()
   const r=await post('/delete',{confirm:ev.target.elements.confirm.value}).catch(()=>null)
   if(!r?.ok)return alert((await r?.json().catch(()=>null))?.message||'Suppression impossible. Vérifiez la connexion.')
-  queue=[];await localData('delete').catch(()=>{});localStorage.removeItem('ct');localStorage.removeItem('ctSpace');history.replaceState(null,'','/');location.reload()
+  queue=[];await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');localStorage.removeItem('ctSpace');history.replaceState(null,'','/');location.reload()
  }
 }
 async function linkDevice(){
@@ -656,7 +650,7 @@ function dashboard(){
 async function resetDemo(){
  if(busy||!confirm('Effacer vos essais et retrouver la démo d’origine ?'))return
  busy=true
- try{const r=await post('/reset',{});if(!r.ok)throw 0;queue=[];await localData('delete').catch(()=>{});location.hash='#/accueil';location.reload()}
+ try{const r=await post('/reset',{});if(!r.ok)throw 0;queue=[];await localData('delete').catch(()=>{});await clearFiles();location.hash='#/accueil';location.reload()}
  catch{alert('Remise à zéro impossible. Vérifiez la connexion.')}
  finally{busy=false}
 }
@@ -1056,10 +1050,11 @@ function materials(){linkTo('chantiers/'+(idx+1)+'/materiaux');
 function addItem(){let value=$('#result').textContent;if(value)save(()=>(job.items??=[]).push({name:$('#type').value+' · '+value}),materials)}
 function toggleItem(i){save(()=>job.items[i].ok=!job.items[i].ok,materials)}
 function freeItem(){formBox('Article',input('Article et quantité','name','','text','required'),'Ajouter',d=>save(()=>(job.items??=[]).push(d),materials))}
-function photoSource(src){return new Promise((ok,fail)=>{let im=new Image();im.onload=()=>ok(im);im.onerror=fail;im.src=src})}
+async function photoSource(src){if(isRef(src))try{src=await fileUrl(src)}catch(err){alert('Photo indisponible sans réseau.');throw err}return new Promise((ok,fail)=>{let im=new Image();im.onload=()=>ok(im);im.onerror=fail;im.src=src})}
 function imageDownload(c,name){let a=document.createElement('a');a.href=c.toDataURL('image/jpeg',.92);a.download=name+'.jpg';a.click()}
 async function sketch(i=-1){
- if(reserved('photos'))returnlinkTo('chantiers/'+(idx+1)+'/croquis'+(i<0?'':'/'+(i+1)));
+ if(reserved('photos'))return
+ linkTo('chantiers/'+(idx+1)+'/croquis'+(i<0?'':'/'+(i+1)));
 
  dialog.close()
  render(back('Chantier','sheet()')+title('Croquis',e(job.title)+' · Dessin libre ou cote annotée')+`<div class="drawing"><div class="row"><select id="tool"><option>Trait libre</option><option>Droite</option><option>Rectangle</option><option>Texte / cote</option></select><input aria-label="Couleur" id="ink" type="color" value="${i<0?'#0c2442':'#ff5426'}">${btn('Annuler','undoDraw()','plain')}</div><input id="label" placeholder="Texte à placer, ex. 3,50 m" hidden><canvas></canvas>${btn('Enregistrer une copie dans Photos','saveDraw()','wide')}${btn('Télécharger le JPEG',"imageDownload($('canvas'),'Croquis')",'link')}</div>`)
@@ -1123,6 +1118,121 @@ function exportCash(){
 }
 
 
+// Photos et mémos : le chantier garde une référence, le fichier est rangé à part sur l'appareil et sur le serveur.
+let filesOn=localStorage.ctFiles==='1',filesFull=false,filesLeft=0,spaceFull=false,sendingFiles=null
+const FILE_LISTS=['photos','memos'],fileUrls=new Map(),isRef=v=>typeof v==='string'&&/^f:[0-9a-f]{64}$/.test(v),isData=v=>typeof v==='string'&&v.startsWith('data:')
+const refsOf=list=>new Set((list||[]).flatMap(j=>FILE_LISTS.flatMap(k=>(j[k]||[]).filter(isRef))))
+const fileKey=id=>(state?.space||localStorage.ctSpace||'')+'|'+id
+// « files » : les fichiers. « todo » : ceux que le serveur n'a pas encore.
+function fileBox(mode,fn){
+ return new Promise((ok,fail)=>{
+  const r=indexedDB.open('carneteo-files',1);r.onupgradeneeded=()=>{r.result.createObjectStore('files');r.result.createObjectStore('todo')};r.onerror=()=>fail(r.error)
+  r.onsuccess=()=>{const db=r.result,tx=db.transaction(['files','todo'],mode),q=fn(tx.objectStore('files'),tx.objectStore('todo'));tx.oncomplete=()=>{db.close();ok(q?.result)};tx.onabort=()=>{db.close();fail(tx.error)}}
+ })
+}
+const clearFiles=()=>fileBox('readwrite',(f,t)=>{f.clear();t.clear()}).catch(()=>{})
+const todoFiles=()=>fileBox('readonly',(f,t)=>t.getAllKeys()).then(l=>(l||[]).filter(k=>k.startsWith(fileKey('')))).catch(()=>[])
+async function fileId(text){return 'f:'+[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))].map(b=>b.toString(16).padStart(2,'0')).join('')}
+// Avant l'enregistrement : une photo ajoutée est mise de côté et remplacée par sa référence.
+async function liftFiles(){
+ if(!filesOn)return
+ const known=new Set(base.flatMap(j=>FILE_LISTS.flatMap(k=>j[k]||[])))
+ for(const j of jobs)for(const k of FILE_LISTS)for(const [n,v] of (j[k]||[]).entries())if(isData(v)&&!known.has(v)){
+  try{const id=await fileId(v);await fileBox('readwrite',(f,t)=>{f.put({data:v},fileKey(id));t.put(1,fileKey(id))});j[k][n]=id}catch{}
+ }
+}
+// Envoie les fichiers en attente. Faux seulement si le réseau manque : un espace plein ne bloque jamais le reste.
+function sendFiles(){return sendingFiles??=sendAll().finally(()=>sendingFiles=null)}
+async function sendAll(){
+ if(!filesOn)return true
+ const want=refsOf(jobs);let left=0,full=false
+ for(const key of await todoFiles()){
+  const id=key.slice(key.indexOf('|')+1)
+  if(!want.has(id)){await fileBox('readwrite',(f,t)=>{f.delete(key);t.delete(key)}).catch(()=>{});continue}
+  if(full){left++;continue}
+  const file=await fileBox('readonly',f=>f.get(key)).catch(()=>null);if(!file?.data)continue
+  const r=await post('/file',{id,data:file.data}).catch(()=>null)
+  if(!r){filesLeft=left+1;return false}
+  if(r.ok){const blob=await (await fetch(file.data)).blob();await fileBox('readwrite',(f,t)=>{f.put({blob},key);t.delete(key)}).catch(()=>{});continue}
+  left++;if(r.status===413)full=true;else break
+ }
+ filesLeft=left;filesFull=full
+ return true
+}
+async function fileBlob(id){
+ const key=fileKey(id),mine=await fileBox('readonly',f=>f.get(key)).catch(()=>null)
+ if(mine)return mine.blob||(await fetch(mine.data)).blob()
+ const r=await fetch(API+'/file/'+id.slice(2),{headers:{authorization:localStorage.ct}});if(!r.ok)throw Error('Photo indisponible')
+ const blob=await r.blob();await fileBox('readwrite',f=>{f.put({blob},key)}).catch(()=>{})
+ return blob
+}
+function fileUrl(id){
+ if(!fileUrls.has(id)){const p=fileBlob(id).then(b=>URL.createObjectURL(b));p.catch(()=>fileUrls.delete(id));fileUrls.set(id,p)}
+ return fileUrls.get(id)
+}
+const fileSrc=v=>isRef(v)?'data-file="'+v+'"':'src="'+e(v)+'"'
+function showFiles(){
+ for(const el of document.querySelectorAll('[data-file]:not([data-seen])')){
+  el.dataset.seen='1'
+  fileUrl(el.dataset.file).then(u=>{el.src=u},()=>{el.classList.add('noFile');el.alt='Photo indisponible sans réseau'})
+ }
+}
+new MutationObserver(showFiles).observe(document.body,{childList:true,subtree:true})
+// À l'ouverture : le serveur déplace les anciennes photos s'il ne l'a pas encore fait, puis on garde celles des chantiers en cours pour travailler sans réseau.
+async function startFiles(){
+ const r=await fetch(API+'/files',{headers:{authorization:localStorage.ct}}).catch(()=>null)
+ if(r?.status===404){filesOn=false;delete localStorage.ctFiles;return}
+ if(!r?.ok)return
+ filesOn=true;localStorage.ctFiles='1'
+ await refresh()
+ if((await todoFiles()).length){await sendFiles();statusBar()}
+ if(navigator.connection?.saveData)return
+ const have=new Set(await fileBox('readonly',f=>f.getAllKeys()).catch(()=>[]))
+ for(const id of [...refsOf(jobs.filter(j=>!(j.percent>=100)))].slice(0,150)){if(!localStorage.ct||offline)return;if(!have.has(fileKey(id)))await fileBlob(id).catch(()=>{})}
+}
+async function backup(){
+ const r=await fetch(API+'/journal',{headers:{authorization:localStorage.ct}}).catch(()=>null)
+ const registre=r?.ok?await r.json():null
+ if(!registre&&!confirm('Hors ligne : le registre des encaissements ne sera pas inclus. Exporter quand même ?'))return
+ const refs=[...refsOf(jobs)],parts=[JSON.stringify({exporte:new Date().toISOString(),...state,registre}).slice(0,-1)+',"fichiers":{'];let first=true,missing=0
+ for(const [n,id] of refs.entries()){
+  if(refs.length>5)statusBar('Préparation de l’export · photo '+(n+1)+' sur '+refs.length)
+  try{const b=await fileBlob(id),text=await new Promise((ok,no)=>{const f=new FileReader();f.onload=()=>ok(f.result);f.onerror=no;f.readAsDataURL(b)});parts.push(new Blob([(first?'':',')+JSON.stringify(id)+':'+JSON.stringify(text)]));first=false}catch{missing++}
+ }
+ parts.push('}}');statusBar()
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type:'application/json'}));a.download='Carneteo-'+dateKey()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+ if(missing)alert(missing+' photo'+(missing>1?'s manquent':' manque')+' dans cet export. Recommencez avec une bonne connexion.')
+}
+// Adresse e-mail à confirmer.
+async function askVerify(){
+ const r=await post('/verify',{}).catch(()=>null),d=await r?.json().catch(()=>null)
+ if(!r?.ok)return alert(r?.status===429?'Trop de codes demandés. Réessayez dans une heure.':d?.message||'Envoi impossible. Vérifiez la connexion.')
+ if(d.verified){state.verified=true;return statusBar()}
+ formBox('Confirmer mon e-mail','<p>Un code vient d’être envoyé à <b>'+e(d.email)+'</b>. Pensez aux courriers indésirables.</p>'+input('Code à 8 chiffres','code','','text','required inputmode="numeric" autocomplete="one-time-code" maxlength="12"')+'<button type="button" class="link" onclick="fixMail()">Ce n’est pas la bonne adresse</button>','Confirmer',async v=>{
+  const r=await post('/verify',{code:v.code}).catch(()=>null)
+  if(!r?.ok)return alert((await r?.json().catch(()=>null))?.message||'Vérification impossible. Réessayez.')
+  state.verified=true;remember().catch(()=>{});dialog.close();statusBar()
+ })
+}
+function fixMail(){
+ dialog.close()
+ formBox('Corriger mon e-mail',input('E-mail','email',state.email,'email','required maxlength="180"'),'Envoyer un code',async v=>{
+  const r=await post('/verify',{email:v.email}).catch(()=>null),d=await r?.json().catch(()=>null)
+  if(!r?.ok)return alert(r?.status===429?'Trop de codes demandés. Réessayez dans une heure.':d?.message||'Modification impossible. Vérifiez la connexion.')
+  state.email=d.email;dialog.close();askVerify()
+ })
+}
+// Rappels en haut d'un devis ou d'une facture : régime de TVA jamais choisi, décennale absente.
+function docHints(){
+ if(state.demo)return ''
+ const d=state.details,box=(t,s,a)=>'<section class="docHint"><b>'+t+'</b><small>'+s+'</small><div>'+a.map(([l,f])=>'<button type="button" class="link" onclick="'+f+'">'+l+'</button>').join('')+'</div></section>'
+ return (Object.hasOwn(d,'regime')?'':box('Facturez-vous la TVA ?','Les lignes sont à '+num(Number(d.tax??20))+' % tant que vous n’avez pas répondu. En micro-entreprise, la TVA n’est souvent pas facturée.',[['Oui, je la facture',"setRegime('')"],['Non, je ne la facture pas',"setRegime('franchise')"]]))+
+ (d.insurance||d.insuranceOff?'':box('Assurance décennale','Elle n’apparaît pas encore sur vos documents. Indiquez-la si vos travaux y sont soumis.',[['Ajouter mon assurance','setInsurance()'],['Je ne suis pas concerné','noInsurance()']]))
+}
+const drawHints=()=>{const el=$('#hints');if(el)el.innerHTML=docHints()}
+function setInsurance(){formBox('Assurance décennale',input('Assureur, numéro de contrat, zone couverte','insurance','','text','required maxlength="200"'),'Enregistrer',v=>storeSettings({...state.details,insurance:v.insurance.trim()},drawHints))}
+function noInsurance(){storeSettings({...state.details,insuranceOff:'1'},drawHints)}
+
 // Chaque modification part dans une file conservée sur l'appareil, puis vers le serveur.
 let dirtyPeer=false
 window.addEventListener('storage',e=>{if(e.key==='ctChanges')dirtyPeer=true})
@@ -1169,11 +1279,13 @@ function statusBar(message){
  const todo=(jobs||[]).findIndex(j=>j.conflicts?.length)
  let el=$('#sync')
  if(!el){el=document.createElement('div');el.id='sync';main.before(el)}
- el.textContent=message||(expired?'Session expirée · Vos modifications sont conservées sur cet appareil. ':offline?'Hors ligne · '+(queue.length?'Modifications conservées sur cet appareil. Envoi à la reconnexion.':'Copie locale de vos dossiers.'):todo>=0?'Une information a été modifiée sur deux appareils. ':isFree()&&!state.access.left?'Version gratuite : vos '+state.access.max+' documents du mois sont utilisés. ':state?.access?.state==='late'?'Votre paiement n’a pas abouti. ':state?.access?.state==='trial'&&daysLeft(state.access.until)<=7?'Votre essai se termine dans '+daysLeft(state.access.until)+' jour'+(daysLeft(state.access.until)>1?'s':'')+'. ':'')
+ el.textContent=message||(expired?'Session expirée · Vos modifications sont conservées sur cet appareil. ':offline?'Hors ligne · '+(queue.length?'Modifications conservées sur cet appareil. Envoi à la reconnexion.':'Copie locale de vos dossiers.'):spaceFull?'Espace plein : vos derniers changements restent sur cet appareil. Écrivez à contact@mrdigitalsolutions.fr. ':filesFull?'Espace photos plein : '+filesLeft+' photo'+(filesLeft>1?'s ou mémos restent':' ou mémo reste')+' seulement sur cet appareil. Supprimez des photos anciennes. ':todo>=0?'Une information a été modifiée sur deux appareils. ':isFree()&&!state.access.left?'Version gratuite : vos '+state.access.max+' documents du mois sont utilisés. ':state?.access?.state==='late'?'Votre paiement n’a pas abouti. ':state?.access?.state==='trial'&&daysLeft(state.access.until)<=7?'Votre essai se termine dans '+daysLeft(state.access.until)+' jour'+(daysLeft(state.access.until)>1?'s':'')+'. ':state?.verified===false?'Confirmez votre e-mail pour recevoir vos rappels. ':'')
+ const mailOnly=!message&&el.textContent.startsWith('Confirmez votre e-mail'),told=spaceFull||filesFull
  el.hidden=!el.textContent
  if(!message&&expired)el.insertAdjacentHTML('beforeend',btn('Me reconnecter','signAgain()','link'))
- else if(!message&&!offline&&todo<0&&!el.hidden)el.insertAdjacentHTML('beforeend',btn(state.access.state==='late'?'Mettre à jour ma carte':'Voir les formules','subscription()','link'))
- else if(!message&&!offline&&todo>=0)el.insertAdjacentHTML('beforeend',btn('Vérifier','openJob('+todo+')','link'))
+ else if(mailOnly)el.insertAdjacentHTML('beforeend',btn('Confirmer','askVerify()','link'))
+ else if(!message&&!offline&&!told&&todo<0&&!el.hidden)el.insertAdjacentHTML('beforeend',btn(state.access.state==='late'?'Mettre à jour ma carte':'Voir les formules','subscription()','link'))
+ else if(!message&&!offline&&!told&&todo>=0)el.insertAdjacentHTML('beforeend',btn('Vérifier','openJob('+todo+')','link'))
 }
 function signAgain(){localStorage.removeItem('ct');location.hash='#/connexion';location.reload()}
 async function remember(added,acked){return localData('put',structuredClone({state,queue}),added,acked)}
@@ -1189,23 +1301,28 @@ function adopt(remote){
 // Vrai si le serveur a renvoyé une version différente.
 async function flush(){
  if(!queue.length)return false
+ if(!await sendFiles()){offline=true;statusBar();return false}
  let r
  try{r=await post('/sync',{revision:state.revision,batches:queue})}catch{}
  if(!r||r.status>=500){offline=true;statusBar();return false}
  offline=false
  if(r.status===401){expired=true;statusBar();return false}
 
- if(!r.ok)throw Error(r.status===413?'Espace plein : réduisez le nombre de photos ou de mémos.':'Enregistrement refusé par le serveur.')
+ spaceFull=r.status===413
+ if(!r.ok)statusBar()
+ if(!r.ok)throw Error(spaceFull?'Votre espace est plein. Vos derniers changements restent sur cet appareil. Écrivez à contact@mrdigitalsolutions.fr.':'Enregistrement refusé par le serveur.')
  const d=await r.json().catch(()=>null)
  if(!d){offline=true;statusBar();return false}
  const acked=queue.map(b=>b.id)
  queue=[];state.revision=d.revision;setAccess(d.access);if(d.jobs)adopt(d.jobs)
  const latest=await remember(null,acked).catch(()=>null)
  if(latest&&(latest.queue.length||latest.state.revision>d.revision)){queue=latest.queue;state.revision=latest.state.revision;adopt(latest.state.jobs)}
+ if(filesLeft)await sendFiles()
  statusBar()
  return Boolean(d.jobs)
 }
 async function persist(){
+ await liftFiles()
  Core.stamp(jobs,()=>crypto.randomUUID())
  const ops=Core.diff(base,jobs);if(!ops.length)return
  const stop=overFree(ops);if(stop)throw Object.assign(Error(FREE[stop][0]),{free:stop})
@@ -1228,6 +1345,7 @@ async function refresh(){
    dirtyPeer=false;const cached=await localData('get').catch(()=>null)
    if(cached?.queue.length){queue=cached.queue;state.revision=cached.state.revision;adopt(cached.state.jobs);changed=true}
   }
+  if(!queue.length&&filesLeft&&Date.now()-(refresh.files||0)>300000){refresh.files=Date.now();await sendFiles();statusBar()}
   if(queue.length)changed=await flush()||changed
   else{
    const get=url=>fetch(API+url,{headers:{authorization:localStorage.ct}}),was=offline
@@ -1298,12 +1416,13 @@ async function loadSpace(){
  if(server&&!queue.length)await remember().catch(()=>{})
  document.body.className='';$('#company').textContent=state.name+(state.demo?' · Démo':'')
  $('.user').textContent=state.demo?'RC':state.name.slice(0,2).toUpperCase()
- routeReady=true;statusBar();dispatch();if(server)setTimeout(refresh,10)
+ routeReady=true;statusBar();dispatch();if(server)setTimeout(startFiles,10)
 }
 async function logout(){
  if(queue.length||busy||(await localData('get').catch(()=>null))?.queue.length)return alert('Attendez la synchronisation avant de quitter.')
+ const waiting=(await todoFiles()).length;if(waiting&&!confirm(waiting+' photo'+(waiting>1?'s ou mémos ne sont':' ou mémo n’est')+' que sur cet appareil et sera perdu si vous vous déconnectez. Continuer ?'))return
  try{await post('/logout',{})}catch{return alert('Reconnectez-vous au serveur pour quitter.')}
- await localData('delete').catch(()=>{});localStorage.removeItem('ct');sessionStorage.removeItem('ct');history.replaceState(null,'','/');location.reload()
+ await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');sessionStorage.removeItem('ct');history.replaceState(null,'','/');location.reload()
 }
 
 
@@ -1379,8 +1498,8 @@ function sheet(){
  <progress max="100" value="${j.percent}"></progress><p>${e(j.address)}</p>
  <div class="contactbar">${phone?'<a href="tel:'+phone+'">'+e(j.phone)+'</a>':btn('Ajouter le téléphone','jobForm(idx)','plain')}<a target="_blank" rel="noopener noreferrer" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(j.address)}">Itinéraire ↗</a></div>
  <div class="actions">${btn('Rendez-vous','visitForm(idx)','secondary')}${btn('Finances','finance(monthNow(),idx)','secondary')}</div></section>
- ${quick(false)}<h2>Notes <span>${j.notes.length}</span></h2><section>${j.notes.map((n,k)=>'<article class="editableNote"><div class="note">'+e(n)+'</div>'+editButtons('notes',k)+'</article>').join('')||'<article>Aucune note</article>'}${btn('Mémo vocal','recordNote()','link')}${(j.memos||[]).map((x,k)=>'<article class="editableMemo"><audio controls style="width:100%" src="'+e(x)+'"></audio>'+editButtons('memos',k)+'</article>').join('')}</section>
- <h2>Photos <span>${j.photos.length}</span></h2><section>${j.photos.length?'<div class="pics">'+j.photos.map((src,i)=>'<button onclick="preview('+i+')"><img alt="Photo du chantier" src="'+e(src)+'"></button>').join('')+'</div>':'<article>Aucune photo</article>'}</section></div>
+ ${quick(false)}<h2>Notes <span>${j.notes.length}</span></h2><section>${j.notes.map((n,k)=>'<article class="editableNote"><div class="note">'+e(n)+'</div>'+editButtons('notes',k)+'</article>').join('')||'<article>Aucune note</article>'}${btn('Mémo vocal','recordNote()','link')}${(j.memos||[]).map((x,k)=>'<article class="editableMemo"><audio controls style="width:100%" '+fileSrc(x)+'></audio>'+editButtons('memos',k)+'</article>').join('')}</section>
+ <h2>Photos <span>${j.photos.length}</span></h2><section>${j.photos.length?'<div class="pics">'+j.photos.map((src,i)=>'<button onclick="preview('+i+')"><img alt="Photo du chantier" '+fileSrc(src)+'></button>').join('')+'</div>':'<article>Aucune photo</article>'}</section></div>
  <div><h2>Cotes <span>${num(total(j.dims))} m²</span></h2><section>${j.dims.map(d=>row(e(d.name),num(d.l)+' × '+num(d.w)+' m · '+num(area(d))+' m²','measure()')).join('')||'<article>Aucune surface relevée</article>'}</section>
  <h2>Documents</h2><section>${documents(j,idx)||'<article>Aucun document</article>'}</section>${toolsBox()}</div></div>`)
 }
@@ -1429,12 +1548,12 @@ function quote(direct=false,k=-1,bill=false){
  
  const viaDocs=!old&&location.hash.startsWith('#/documents')
  linkTo(old?(bill?'factures/':'devis/')+old.id+'/modifier':'chantiers/'+(idx+1)+(bill?'/facture':'/devis'))
- const vat=Number(state.details.tax??20)
+ let vat=Number(state.details.tax??20)
  const make=()=>({name:'',rate:0,qty:1,unit:'unité',vat})
  lines=old?structuredClone(old.lines).map(d=>({...d,vat:d.vat??old.rate??vat})):bill?[]:job.dims.map(d=>({...d,rate:catalog()[0].rate,vat}))
  if(!lines.length)lines.push(make())
  render(back(old?(bill?'Facture ':'Devis ')+old.id:viaDocs?'Documents':'Fiche chantier',old?'manageDoc('+idx+','+k+')':viaDocs?"createPage('"+(bill?'facture':'devis')+"')":'sheet()')+title(old?'Modifier '+old.id:bill?'Nouvelle facture':'Nouveau devis',e(job.client+' · '+job.title))+
- '<form id="quote"><div class="grid"><div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required')+input('Échéance','due',old?.due||afterDays(30),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
+ '<form id="quote"><div class="grid"><div><div id="hints"></div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required')+input('Échéance','due',old?.due||afterDays(30),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
  function draw(){
  $('#lineList').innerHTML=lines.map((l,i)=>`<section class="edit lineEditor" data-index="${i}"><div class="row"><b>Ligne ${i+1}</b>${btn(icons[11],'event.preventDefault();dropLine('+i+')','plain')}</div>
  <label>Désignation<input data-key="name" placeholder="Ex. : pose de carrelage" maxlength="260" required value="${e(l.name)}"></label>
@@ -1468,7 +1587,8 @@ function quote(direct=false,k=-1,bill=false){
  else {if(lines.length===1&&!lines[0].name)lines=[];lines.push({...make(),...x})}
  draw()
  }
- draw()
+ window.setRegime=regime=>storeSettings({...state.details,regime,...(regime?{tax:'0'}:{})},()=>{vat=Number(state.details.tax??20);if(regime)lines.forEach(l=>l.vat=0);draw();drawHints()})
+ draw();drawHints()
  $('#quote').onsubmit=ev=>{
  ev.preventDefault();if(!lines.length||lines.some(l=>!l.name.trim()||!(cents(l)>0)))return alert('Indiquez une désignation, une quantité et un prix pour chaque ligne.')
  const final=bill&&ev.submitter?.value!=='draft'

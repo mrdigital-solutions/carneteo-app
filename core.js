@@ -261,6 +261,6 @@ function arrange(local,remote){
   return r
  })
 }
-return {receipt,cancelOf,canCancel,sum,round,same,area,cents,amounts,taxesOf,issued,KINDS,credits,linked,paidOn,held,netOf,left,progress,build,retentionOf,stamp,diff,apply,arrange,nextId}
+return {receipt,cancelOf,canCancel,sum,round,same,area,cents,amounts,taxesOf,issued,KINDS,credits,linked,paidOn,held,netOf,left,progress,build,retentionOf,stamp,diff,apply,arrange,nextId,digest}
 })()
 if(typeof module!=='undefined')module.exports=Core
