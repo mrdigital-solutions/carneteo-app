@@ -246,7 +246,7 @@ function apply(jobs,ops,{uid,today}){
     for(const k of ['issuer','issuedAt'])delete next[k]
     j.docs[n]=next;continue
    }
-   next.uid=uid();delete next.sign;delete next.agreed;if(!next.invoice)next.status='Brouillon'
+   next.uid=uid();delete next.sign;delete next.agreed;delete next.by;if(!next.invoice)next.status='Brouillon'
    addDoc(j,next,'Copie : '+cur.id+' a aussi été modifié sur un autre appareil')
   }
  }

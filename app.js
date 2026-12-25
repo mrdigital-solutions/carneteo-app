@@ -6,14 +6,16 @@ let state,jobs,idx=0,job,dims,lines,busy=false
 if(!localStorage.ct&&sessionStorage.ct)localStorage.ct=sessionStorage.ct;sessionStorage.removeItem('ct')
 window.addEventListener('storage',v=>{if(v.key==='ct')location.reload()})
 const ONLINE=Boolean(window.CARNETEO),API=window.CARNETEO?.api||''
-const post=(url,obj)=>fetch(API+url,{method:'POST',headers:{authorization:localStorage.ct||'','Content-Type':'application/json'},body:JSON.stringify(obj)})
+const post=(url,obj,wait)=>fetch(API+url,{...(wait?{signal:AbortSignal.timeout(wait)}:{}),method:'POST',headers:{authorization:localStorage.ct||'','Content-Type':'application/json'},body:JSON.stringify(obj)})
 async function save(fn,next){
- if(busy)return
+ if(busy&&!await whenFree())return
  busy=true
+ const slow=setTimeout(()=>toast('Enregistrement…'),900)
  const original=structuredClone(jobs)
  try{fn();await persist()
  }catch(err){state.jobs=jobs=original;job=jobs[idx];if(err.free)freeLimit(err.free);else alert(err.message);return}
- finally{busy=false}
+ finally{busy=false;clearTimeout(slow)}
+ dirtyBox=dirtyPage=false
  dialog.close();next()
 }
 function styleActions(root){
@@ -60,6 +62,7 @@ function askCompany(next){
  formBox('Il manque vos informations','<p>Votre facture est gardée en brouillon. Elle doit porter votre adresse et votre SIRET. Vous ne les saisissez qu’une fois.</p>'+input('Adresse professionnelle','address',d.address||'','text','required maxlength="200"')+input('SIRET (14 chiffres)','siret',d.siret||'','text','required inputmode="numeric" maxlength="20"')+(Object.hasOwn(d,'regime')?'':'<label>Facturez-vous la TVA ?<select name="regime" required><option value="">Choisir</option><option value="tva">Oui, je la facture</option><option value="franchise">Non (franchise, art. 293 B)</option></select></label>'),'Enregistrer et continuer',async v=>{
   const siret=v.siret.replace(/\s/g,'')
   if(!/^\d{14}$/.test(siret)||!v.address.trim())return alert('Vérifiez l’adresse et le SIRET : il faut 14 chiffres.')
+  if(!confirmOdd({siret}))return
   try{await storeSettings({...state.details,address:v.address.trim(),siret,...(v.regime?{regime:v.regime==='franchise'?'franchise':''}:{}),...(v.regime==='franchise'?{tax:'0'}:{})},()=>{dialog.close();next()})}
   catch{alert('Enregistrement impossible. Vérifiez la connexion.')}
  })
@@ -71,6 +74,7 @@ async function issueDoc(i,k){
  if(queue.length||offline)return alert('Votre document est gardé en brouillon. Reconnectez-vous pour le valider.')
  if(!state.demo&&jobs[i].customerType==='pro'&&!jobs[i].buyerAbroad&&!/^[0-9]{9}$/.test(jobs[i].buyerSiren||'')&&q.kind!=='avoir')return askBuyer(i,()=>{manageDoc(i,k);issueDoc(i,k)})
  if(!state.demo&&(!/^\d{14}$/.test(state.details.siret||'')||!String(state.details.address||'').trim()))return askCompany(()=>{manageDoc(i,k);issueDoc(i,k)})
+ if(state.details.regime==='franchise'&&!credit&&q.tax>0)return taxedInFranchise(i,k)
  if(!confirm('Valider '+(credit?'cet avoir':'cette facture')+' de '+money(q.total)+' TTC ? Le numéro sera définitif et le contenu ne pourra plus être modifié. Aucun envoi au client.'))return
  busy=true
  let message
@@ -92,13 +96,13 @@ function draftNumber(){
 
 const actions=['Note','Photo','Cote','Devis','Facture']
 const quick=home=>`<div class="quick">${actions.map((a,i)=>`<div role="button" tabindex="0" onclick="${home?'pick':'action'}(${i})">${i===4?receiptIcon:icons[i+3]}${a}</div>`).join('')}</div>`
-const short=j=>e(j.client.split(' ').at(-1))
+const short=j=>e(j.client.length>26?j.client.slice(0,25).trim()+'…':j.client)
 const row=(text,sub,act)=>`<article tabindex="0" role="button" onclick="${act}"><div><b>${text}</b><small>${sub}</small></div>${icons[2]}</article>`
 function home(){linkTo('accueil');
 overview()}
-function popup(t,s){dialog.innerHTML='<div class="row"><h1>'+t+'</h1>'+btn(icons[8],'dialog.close()','plain')+'</div>'+s;styleActions(dialog);dialog.showModal()}
+function popup(t,s){dialog.innerHTML='<div class="row"><h1>'+t+'</h1>'+btn(icons[8],'closeBox()','plain')+'</div>'+s;dirtyBox=false;styleActions(dialog);dialog.showModal()}
 
-function menu(){popup('Ajouter',quick(true)+btn('Nouveau chantier','newJob()','wide')+btn('Rendez-vous','visitForm(0)','link')+btn('Clients','dialog.close();clients()','link')+btn('Outils terrain','chooseJob(\'sheet\')','link'))}
+function menu(){popup('Ajouter',quick(true)+btn('Nouveau chantier','newJob()','wide')+btn('Rendez-vous','visitForm(-1)','link')+btn('Clients','dialog.close();clients()','link')+btn('Outils terrain','chooseJob(\'sheet\')','link'))}
 const list=a=>'<section>'+jobs.map((j,i)=>row(e(j.title+' · '+j.client),e(j.address),a(i))).join('')+'</section>'
 function pick(n){
  if(!jobs.length)return jobForm(-1,-1,n)
@@ -134,30 +138,31 @@ function removeAttachment(group,k){
  const label={notes:'cette note',photos:'cette photo',memos:'ce mémo vocal'}[group]
  if(!label||!confirm('Supprimer '+label+' ?'))return
  const jobIndex=idx,entry=job[group][k]
+ if(group!=='notes')undoable.add(entry)
  save(()=>job[group].splice(k,1),()=>{
   sheet()
-  if(group==='notes')offerUndo(jobIndex,k,entry)
+  offerUndo(jobIndex,k,entry,group)
  })
 }
-function offerUndo(jobIndex,k,text){
+function offerUndo(jobIndex,k,text,group='notes'){
  let wrap=$('#undos')
  if(!wrap){wrap=document.createElement('div');wrap.id='undos';document.body.append(wrap)}
  const toast=document.createElement('div')
  toast.setAttribute('role','status')
- toast.innerHTML='Note supprimée <button type="button">Annuler</button>'
+ toast.innerHTML=({notes:'Note supprimée',photos:'Photo supprimée',memos:'Mémo supprimé'})[group]+' <button type="button">Annuler</button>'
  wrap.append(toast)
- const expire=setTimeout(()=>toast.remove(),8000)
+ const expire=setTimeout(()=>{toast.remove();undoable.delete(text)},8000)
  toast.querySelector('button').onclick=()=>{
   if(busy)return
   clearTimeout(expire)
-  save(()=>jobs[jobIndex].notes.splice(k,0,text),()=>{
+  save(()=>(jobs[jobIndex][group]??=[]).splice(k,0,text),()=>{
    toast.remove()
    if(location.hash==='#/chantiers/'+(jobIndex+1))openJob(jobIndex)
   })
  }
 }
 function preview(i){
- popup('Photo','<img style="max-width:100%;max-height:52vh" '+fileSrc(job.photos[i])+'>'+btn('Annoter une copie','sketch('+i+')','wide')+
+ popup('Photo','<img class="photoBig" alt="Photo du chantier" onclick="this.classList.toggle(&quot;full&quot;)" '+fileSrc(job.photos[i])+'>'+btn('Annoter une copie','sketch('+i+')','wide')+
  btn('Remplacer la photo','photo('+i+')','link')+btn(icons[11]+'Supprimer la photo',"removeAttachment('photos',"+i+")",'link remove'))
 }
 const billsOf=(j,q)=>j.docs.filter(d=>d.invoice&&d.quote===q.uid)
@@ -175,16 +180,21 @@ function dropDim(i,toQuote){
 
 function photo(index=-1){
  if(reserved('photos'))return
- const owner=idx
- popup('Photo · '+short(job),'<p>Prendre une photo ou choisir une image</p><input type="file" accept="image/*">')
+ const owner=idx,many=index<0
+ popup((many?'Photos · ':'Photo · ')+short(job),'<p>'+(many?'Prenez une photo ou choisissez-en une ou plusieurs.':'Prenez une photo ou choisissez une image.')+'</p><input type="file" accept="image/*" aria-label="Photos" '+(many?'multiple':'')+'><p id="photoStep" role="status"></p>')
  $('dialog input').onchange=async ev=>{
- let file=ev.target.files[0];if(!file)return
- try{let im=await createImageBitmap(file),c=document.createElement('canvas'),s=Math.min(1,1440/Math.max(im.width,im.height));c.width=im.width*s;c.height=im.height*s;c.getContext('2d').drawImage(im,0,0,c.width,c.height);im.close()
- if(dialog.open&&ev.target.isConnected&&owner===idx){
- const src=c.toDataURL('image/jpeg',.82)
- if(index>=0&&!confirm('Remplacer la photo actuelle ?'))return
- save(()=>{if(index<0)job.photos.unshift(src);else job.photos[index]=src},sheet)
- }}catch{alert('Image illisible. Essayez un JPEG ou un PNG.')}}
+  const files=[...ev.target.files].slice(0,20),ready=[];let bad=0;if(!files.length)return
+  for(const [n,file] of files.entries()){
+   if(!ev.target.isConnected)return
+   $('#photoStep').textContent='Préparation '+(n+1)+' sur '+files.length+'…'
+   try{const im=await createImageBitmap(file),c=document.createElement('canvas'),s=Math.min(1,1440/Math.max(im.width,im.height));c.width=im.width*s;c.height=im.height*s;c.getContext('2d').drawImage(im,0,0,c.width,c.height);im.close();ready.push(c.toDataURL('image/jpeg',.82))}catch{bad++}
+  }
+  if(!dialog.open||!ev.target.isConnected||owner!==idx)return
+  $('#photoStep').textContent=''
+  if(bad)alert(bad>1?bad+' images sont illisibles. Essayez en JPEG ou PNG.':'Une image est illisible. Essayez un JPEG ou un PNG.')
+  if(!ready.length||!many&&!confirm('Remplacer la photo actuelle ?'))return
+  save(()=>{if(many)job.photos.unshift(...ready.reverse());else job.photos[index]=ready[0]},sheet)
+ }
 }
 
 document.querySelectorAll('nav div,.brand').forEach((el,i)=>{el.setAttribute('role','button');el.tabIndex=0;el.onclick=[home,home,allJobs,()=>calendar(),docs][i]})
@@ -192,7 +202,7 @@ document.addEventListener('keydown',ev=>{if(ev.target.matches('[role=button]')&&
 const blank=()=>({name:'',l:0,w:0})
 function measure(toQuote=false){linkTo('chantiers/'+(idx+1)+'/cotes'+(toQuote?'/devis':''));
 dims=structuredClone(job.dims);if(!dims.length)dims.push(blank());drawDims(toQuote)}
-function field(label,val,code,decimal=false){return `<label>${label}<input required maxlength="${decimal?8:80}" value="${e(val)}" oninput="${code}" ${decimal?'inputmode="decimal" pattern="[0-9]{1,5}([,.][0-9]{1,2})?" placeholder="0,00"':'pattern=".*\\S.*" placeholder="Ex. Sol, mur nord"'}></label>`}
+function field(label,val,code,decimal=false){return `<label>${label}<input required maxlength="${decimal?8:80}" value="${e(val)}" oninput="${code}" ${decimal?'inputmode="decimal" pattern="[0-9]{1,3}([,.][0-9]{1,2})?" title="En mètres, 2 chiffres après la virgule au maximum" placeholder="0,00"':'pattern=".*\\S.*" placeholder="Ex. Sol, mur nord"'}></label>`}
 function drawDims(toQuote){
  render(back('Fiche chantier','sheet()')+title('Prise de cotes',e(job.title+' · '+job.client))+`<form id="measures"><div class="grid"><div>${dims.map((d,i)=>`<section class="edit"><div class="row"><b>Surface ${i+1}</b>${btn(icons[11],'event.preventDefault();dropDim('+i+','+toQuote+')','plain')}</div>${field('Zone',d.name,'dims['+i+'].name=this.value')}<div class="pair">${['l','w'].map((k,n)=>field(n?'Largeur / hauteur (m)':'Longueur (m)',d[k]?num(d[k]):'','dims['+i+'].'+k+'=decimal(this);calc()',true)).join('')}</div><output></output></section>`).join('')}${btn(icons[0]+'Ajouter une surface','event.preventDefault();dims.push(blank());drawDims('+toQuote+');document.querySelectorAll(&quot;input&quot;)[dims.length*3-3].focus()','link')}</div>
  <div><section class="summary">Surface totale<strong id="total"></strong><small>Mesures en mètres, au centimètre près.</small></section><button class="wide">${toQuote?'Enregistrer et créer le devis':'Enregistrer les cotes'}</button></div></div></form>`)
@@ -208,7 +218,7 @@ async function composeDocument(i,k){
  if(q.invoice&&q.draft)return alert('Validez la facture avant de la transmettre.')
  const subject=docName(q)+' '+q.id+' · '+state.name
  const text='Bonjour,\n\nVous trouverez en pièce jointe le document '+q.id+' concernant votre chantier « '+(q.title||j.title)+' ».\n\nBien cordialement,\n'+state.name
- const name='Carneteo-'+q.id.replace(/[^A-Za-z0-9_-]/g,'-')
+ const name=fileTitle(q)
  popup('Préparer l’envoi','<form id="sendDoc">'+input('Destinataire','to',j.email||'','email','required maxlength="180"')+input('Objet','subject',subject,'text','required maxlength="160"')+'<label>Message<textarea rows="6" name="body" required maxlength="2000">'+e(text)+'</textarea></label><p role="status">Préparation de la pièce jointe…</p><button disabled class="wide">Préparation…</button><small id="sendHint">Aucun envoi automatique.</small></form>')
  const form=$('#sendDoc'),status=form.querySelector('p'),go=form.querySelector('button')
  const stamp=state.revision
@@ -235,14 +245,14 @@ async function composeDocument(i,k){
    const title=Array.from(subject).reduce((a,c,n)=>{if(n%14===0)a.push('');a[a.length-1]+=c;return a},[]).map(t=>'=?UTF-8?B?'+b64(enc(t))+'?=').join('\r\n ')
    const msg=['X-Unsent: 1','To: '+to,'Subject: '+title,'MIME-Version: 1.0','Content-Type: multipart/mixed; boundary="'+split+'"','','--'+split,'Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64','',lines(enc(body)),'--'+split,'Content-Type: application/pdf; name="'+file.name+'"','Content-Disposition: attachment; filename="'+file.name+'"','Content-Transfer-Encoding: base64','',lines(new Uint8Array(await file.arrayBuffer())),'--'+split+'--',''].join('\r\n')
    const a=document.createElement('a');a.download=name+'.eml';a.href=URL.createObjectURL(new Blob([msg],{type:'message/rfc822'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)
-   status.textContent='Brouillon téléchargé avec son PDF. Aucun message envoyé.'
+   status.textContent='Brouillon téléchargé avec son PDF. Aucun message envoyé.';offerSent(i,k)
   }
   form.onsubmit=async ev=>{
    ev.preventDefault()
    const data=Object.fromEntries(new FormData(form))
    if(!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(data.to)||!data.subject.trim()||!data.body.trim()){status.textContent='Vérifiez le destinataire, l’objet et le message.';return}
    if(canShare&&ev.submitter===go){
-    try{await navigator.share({title:data.subject,text:data.body,files:[file]});status.textContent='Le partage ne préremplit pas toujours le destinataire. Vérifiez votre messagerie.'}
+    try{await navigator.share({title:data.subject,text:data.body,files:[file]});status.textContent='Le partage ne préremplit pas toujours le destinataire. Vérifiez votre messagerie.';offerSent(i,k)}
     catch(err){if(err.name!=='AbortError')status.textContent='Partage indisponible. Téléchargez le brouillon ci-dessous.'}
    }else await draft(data)
   }
@@ -255,7 +265,7 @@ async function downloadPDF(index,doc){
  if(queue.length||offline)return alert('Le PDF est préparé par le serveur. Il sera disponible dès la reconnexion.')
  if(busy)return;busy=true
  const msg=document.createElement('p');msg.textContent='Préparation du PDF…';msg.className='toast';(dialog.open?dialog:document.body).append(msg)
- try{let r=await post('/pdf',{uid:jobs[index].docs[doc].uid});if(r.status===402)return freeLimit('docs');if(!r.ok)throw Error();let a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='Carneteo-'+jobs[index].docs[doc].id+'.pdf';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);dialog.close()}catch{alert('PDF indisponible. Vérifiez la connexion et la synchronisation du dossier.')}finally{busy=false;msg.remove()}
+ try{let r=await post('/pdf',{uid:jobs[index].docs[doc].uid});if(r.status===402)return freeLimit('docs');if(!r.ok)throw Error();let a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download=fileTitle(jobs[index].docs[doc])+'.pdf';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);dialog.close()}catch{alert('PDF indisponible. Vérifiez la connexion et la synchronisation du dossier.')}finally{busy=false;msg.remove()}
 }
 
 const trades={"Carreleur":[["Pose seule",30,"m²","Pose de carrelage"],["Pose avec fourniture",40,"m²","Pose de carrelage"],["Plinthes",9,"ml","Plinthes, seuils et finitions"],["Pose carrelage sol, petit et moyen format",38,"m²","Pose de carrelage"],["Pose carrelage sol, grand format 60 x 60 et plus",48,"m²","Pose de carrelage"],["Pose carrelage sol, très grand format 120 cm",65,"m²","Pose de carrelage"],["Pose carrelage en diagonale ou à motifs",55,"m²","Pose de carrelage"],["Pose faïence murale",42,"m²","Murs, faïence et salle de bain"],["Pose faïence, petit format ou métro",55,"m²","Murs, faïence et salle de bain"],["Pose mosaïque",75,"m²","Murs, faïence et salle de bain"],["Pose carreaux de ciment",70,"m²","Pose de carrelage"],["Pose pierre naturelle",75,"m²","Pose de carrelage"],["Pose carrelage extérieur collé",50,"m²","Pose de carrelage"],["Pose dalles sur plots, terrasse",45,"m²","Pose de carrelage"],["Crédence de cuisine, pose",55,"m²","Murs, faïence et salle de bain"],["Receveur de douche à carreler, fourni et posé",450,"unité","Murs, faïence et salle de bain"],["Étanchéité sous carrelage, pièce humide",22,"m²","Dépose et préparation"],["Ragréage du sol",15,"m²","Dépose et préparation"],["Primaire d’accrochage",4,"m²","Dépose et préparation"],["Chape traditionnelle",32,"m²","Dépose et préparation"],["Chape allégée",38,"m²","Dépose et préparation"],["Natte de désolidarisation, fournie et posée",24,"m²","Dépose et préparation"],["Dépose ancien carrelage et évacuation",25,"m²","Dépose et préparation"],["Dépose faïence murale",20,"m²","Dépose et préparation"],["Marche carrelée avec contremarche",48,"ml","Plinthes, seuils et finitions"],["Nez de marche, fourni et posé",22,"ml","Plinthes, seuils et finitions"],["Profilé de finition, fourni et posé",12,"ml","Plinthes, seuils et finitions"],["Seuil ou barre de seuil",25,"unité","Plinthes, seuils et finitions"],["Découpe ou perçage spécial",12,"unité","Plinthes, seuils et finitions"],["Niche de douche carrelée",140,"unité","Plinthes, seuils et finitions"],["Réfection des joints",18,"m²","Plinthes, seuils et finitions"],["Joint silicone sanitaire",8,"ml","Plinthes, seuils et finitions"],["Colle et joint, fourniture",9,"m²","Plinthes, seuils et finitions"]],"Peintre":[["Peinture en deux couches",24,"m²","Murs, plafonds et sols"],["Préparation des murs",12,"m²","Préparation des supports"],["Retouches",38,"h","Murs, plafonds et sols"],["Peinture murs, acrylique mate ou satinée, deux couches",22,"m²","Murs, plafonds et sols"],["Peinture plafond, deux couches",25,"m²","Murs, plafonds et sols"],["Peinture pièce humide, deux couches",27,"m²","Murs, plafonds et sols"],["Peinture velours haut de gamme, deux couches",32,"m²","Murs, plafonds et sols"],["Sous-couche ou impression",8,"m²","Préparation des supports"],["Lessivage et dégraissage",5,"m²","Préparation des supports"],["Rebouchage et ponçage léger",7,"m²","Préparation des supports"],["Enduit de lissage complet",16,"m²","Préparation des supports"],["Ratissage deux passes",20,"m²","Préparation des supports"],["Traitement des fissures avec bande",12,"ml","Préparation des supports"],["Traitement anti-humidité ou taches",18,"m²","Préparation des supports"],["Dépose papier peint",7,"m²","Préparation des supports"],["Pose papier peint standard",18,"m²","Papier peint et revêtements"],["Pose papier peint intissé ou panoramique",28,"m²","Papier peint et revêtements"],["Pose toile de verre à peindre",14,"m²","Papier peint et revêtements"],["Toile de verre avec peinture deux couches",30,"m²","Papier peint et revêtements"],["Peinture porte, deux faces et huisserie",95,"unité","Portes, fenêtres et boiseries"],["Peinture fenêtre, deux faces",85,"unité","Portes, fenêtres et boiseries"],["Peinture volet battant, deux faces",75,"unité","Portes, fenêtres et boiseries"],["Peinture radiateur",60,"unité","Portes, fenêtres et boiseries"],["Peinture plinthes",7,"ml","Portes, fenêtres et boiseries"],["Peinture boiseries et lambris",30,"m²","Portes, fenêtres et boiseries"],["Peinture escalier, par marche",28,"unité","Portes, fenêtres et boiseries"],["Peinture garde-corps ou grille métallique",38,"m²","Portes, fenêtres et boiseries"],["Lasure ou vernis bois, deux couches",26,"m²","Portes, fenêtres et boiseries"],["Peinture façade, deux couches",30,"m²","Murs, plafonds et sols"],["Peinture de sol garage, époxy",34,"m²","Murs, plafonds et sols"],["Enduit décoratif ou effet béton",70,"m²","Papier peint et revêtements"],["Protection des sols et meubles",4,"m²","Préparation des supports"]],"Plaquiste":[["Cloison",42,"m²","Cloisons et doublages"],["Faux plafond",48,"m²","Plafonds"],["Bandes",5,"ml","Bandes et finitions"],["Cloison placo 72 mm avec isolant",55,"m²","Cloisons et doublages"],["Cloison placo 98 mm avec isolant",68,"m²","Cloisons et doublages"],["Cloison hydrofuge, pièce humide",62,"m²","Cloisons et doublages"],["Cloison acoustique renforcée",75,"m²","Cloisons et doublages"],["Cloison coupe-feu 1 heure",78,"m²","Cloisons et doublages"],["Doublage collé avec isolant",42,"m²","Cloisons et doublages"],["Doublage sur ossature avec isolant 100 mm",58,"m²","Cloisons et doublages"],["Habillage de mur sans isolant",36,"m²","Cloisons et doublages"],["Faux plafond suspendu BA13",52,"m²","Plafonds"],["Faux plafond hydrofuge",60,"m²","Plafonds"],["Faux plafond acoustique",72,"m²","Plafonds"],["Faux plafond démontable, dalles 60 x 60",48,"m²","Plafonds"],["Rampant sous toiture avec isolant 200 mm",72,"m²","Isolation"],["Isolation combles perdus, laine soufflée",26,"m²","Isolation"],["Isolation combles, laine déroulée 300 mm",30,"m²","Isolation"],["Pare-vapeur, fourni et posé",7,"m²","Isolation"],["Caisson ou coffrage de gaine",65,"ml","Bandes et finitions"],["Niche ou étagère en placo",130,"unité","Bandes et finitions"],["Trappe de visite",85,"unité","Portes et trappes"],["Pose bloc-porte",190,"unité","Portes et trappes"],["Bloc-porte standard, fourni et posé",340,"unité","Portes et trappes"],["Porte à galandage, châssis fourni et posé",620,"unité","Portes et trappes"],["Bande armée et angle renforcé",9,"ml","Bandes et finitions"],["Découpe pour spot",9,"unité","Bandes et finitions"],["Enduit de finition complet",14,"m²","Bandes et finitions"],["Corniche, fournie et posée",18,"ml","Plafonds"],["Réparation de placo",85,"unité","Démolition et réparations"],["Démolition de cloison et évacuation",28,"m²","Démolition et réparations"]],"Parqueteur":[["Pose flottante",22,"m²","Pose de parquet et sols"],["Pose collée",35,"m²","Pose de parquet et sols"],["Plinthes",8,"ml","Plinthes, seuils et réparations"],["Pose stratifié clipsé",20,"m²","Pose de parquet et sols"],["Pose parquet contrecollé flottant",26,"m²","Pose de parquet et sols"],["Pose parquet massif collé",42,"m²","Pose de parquet et sols"],["Pose parquet massif cloué sur lambourdes",52,"m²","Pose de parquet et sols"],["Pose en bâtons rompus",60,"m²","Pose de parquet et sols"],["Pose point de Hongrie",72,"m²","Pose de parquet et sols"],["Pose sol vinyle clipsé",22,"m²","Pose de parquet et sols"],["Pose sol PVC en lés",20,"m²","Pose de parquet et sols"],["Pose moquette",15,"m²","Pose de parquet et sols"],["Sous-couche acoustique, fournie et posée",7,"m²","Dépose et préparation"],["Film pare-humidité",3,"m²","Dépose et préparation"],["Lambourdes, fournies et posées",24,"m²","Dépose et préparation"],["Panneau OSB ou aggloméré, fourni et posé",28,"m²","Dépose et préparation"],["Ragréage du sol",15,"m²","Dépose et préparation"],["Ponçage parquet ancien, trois passes",24,"m²","Ponçage et finitions"],["Vitrification trois couches",18,"m²","Ponçage et finitions"],["Ponçage et vitrification",40,"m²","Ponçage et finitions"],["Huilage ou cirage",16,"m²","Ponçage et finitions"],["Mise en teinte",12,"m²","Ponçage et finitions"],["Réparation de lames",48,"h","Plinthes, seuils et réparations"],["Remplacement de lame",35,"unité","Plinthes, seuils et réparations"],["Plinthe bois, fournie et posée",14,"ml","Plinthes, seuils et réparations"],["Quart de rond",6,"ml","Plinthes, seuils et réparations"],["Barre de seuil, fournie et posée",32,"unité","Plinthes, seuils et réparations"],["Recoupe bas de porte",28,"unité","Plinthes, seuils et réparations"],["Terrasse bois sur lambourdes, pose",58,"m²","Pose de parquet et sols"],["Dépose ancien parquet ou sol souple",12,"m²","Dépose et préparation"],["Habillage de marche",85,"unité","Plinthes, seuils et réparations"]],"Maçon":[["Mur en parpaing 20 cm",68,"m²","Murs et maçonnerie"],["Mur en brique creuse",78,"m²","Murs et maçonnerie"],["Mur en béton cellulaire",80,"m²","Murs et maçonnerie"],["Mur en pierre",230,"m²","Murs et maçonnerie"],["Cloison en brique ou carreau de plâtre",52,"m²","Murs et maçonnerie"],["Dalle béton armé 12 cm",78,"m²","Dalles, béton et planchers"],["Dalle béton extérieure finition balayée",72,"m²","Dalles, béton et planchers"],["Chape traditionnelle",32,"m²","Dalles, béton et planchers"],["Hérisson et film sous dalle",24,"m²","Dalles, béton et planchers"],["Béton coulé, fourni et mis en œuvre",210,"m³","Dalles, béton et planchers"],["Béton armé pour fondations",260,"m³","Dalles, béton et planchers"],["Fouille en rigole à la mini-pelle",60,"m³","Terrassement et réseaux"],["Terrassement et décapage",9,"m²","Terrassement et réseaux"],["Évacuation des terres",48,"m³","Terrassement et réseaux"],["Chaînage et raidisseur",38,"ml","Murs et maçonnerie"],["Linteau béton, fourni et posé",85,"ml","Murs et maçonnerie"],["Appui de fenêtre",95,"ml","Murs et maçonnerie"],["Seuil de porte",120,"unité","Murs et maçonnerie"],["Ouverture dans mur non porteur",450,"forfait","Ouvertures et démolition"],["Ouverture dans mur porteur avec poutre",2800,"forfait","Ouvertures et démolition"],["Poutre métallique, fournie et posée",260,"ml","Ouvertures et démolition"],["Plancher poutrelles et hourdis",98,"m²","Dalles, béton et planchers"],["Escalier béton",1900,"forfait","Dalles, béton et planchers"],["Enduit ciment sur mur",30,"m²","Enduits et réparations"],["Rejointoiement de pierres",62,"m²","Enduits et réparations"],["Réparation de fissure",42,"ml","Enduits et réparations"],["Regard béton, fourni et posé",180,"unité","Terrassement et réseaux"],["Canalisation PVC enterrée",48,"ml","Terrassement et réseaux"],["Bordure béton",32,"ml","Terrassement et réseaux"],["Démolition de mur et évacuation",55,"m²","Ouvertures et démolition"],["Muret de clôture",165,"ml","Murs et maçonnerie"],["Location de benne et évacuation",390,"forfait","Ouvertures et démolition"]],"Électricien":[["Câblage complet d’une pièce, au m²",75,"m²","Câblage"],["Rénovation électrique complète",95,"m²","Câblage"],["Prise de courant en saillie, fournie et posée",70,"unité","Prises et interrupteurs"],["Prise de courant encastrée, fournie et posée",95,"unité","Prises et interrupteurs"],["Prise dédiée 20 A",120,"unité","Prises et interrupteurs"],["Prise 32 A plaque de cuisson",160,"unité","Prises et interrupteurs"],["Prise RJ45",110,"unité","Prises et interrupteurs"],["Prise TV",95,"unité","Prises et interrupteurs"],["Interrupteur simple",75,"unité","Prises et interrupteurs"],["Va-et-vient, deux points",150,"unité","Prises et interrupteurs"],["Remplacement prise ou interrupteur",40,"unité","Prises et interrupteurs"],["Point lumineux au plafond",95,"unité","Éclairage"],["Spot LED encastré, fourni et posé",65,"unité","Éclairage"],["Pose de luminaire fourni par le client",45,"unité","Éclairage"],["Applique extérieure",120,"unité","Éclairage"],["Détecteur de mouvement",110,"unité","Éclairage"],["Tableau électrique une rangée",550,"unité","Tableau et sécurité"],["Tableau électrique deux rangées",850,"unité","Tableau et sécurité"],["Tableau électrique trois rangées",1250,"unité","Tableau et sécurité"],["Disjoncteur, fourni et posé",50,"unité","Tableau et sécurité"],["Interrupteur différentiel, fourni et posé",130,"unité","Tableau et sécurité"],["Mise à la terre",380,"forfait","Tableau et sécurité"],["Mise en sécurité de l’installation",1400,"forfait","Tableau et sécurité"],["Tirage de câble sous gaine",14,"ml","Câblage"],["Goulotte, fournie et posée",16,"ml","Câblage"],["Saignée et rebouchage",22,"ml","Câblage"],["VMC simple flux, fournie et posée",550,"unité","Chauffage, ventilation et équipements"],["Radiateur électrique, pose et raccordement",110,"unité","Chauffage, ventilation et équipements"],["Sèche-serviettes électrique, pose",130,"unité","Chauffage, ventilation et équipements"],["Volet roulant, raccordement",140,"unité","Chauffage, ventilation et équipements"],["Interphone ou visiophone, pose",240,"unité","Chauffage, ventilation et équipements"],["Borne de recharge 7 kW, pose",950,"forfait","Chauffage, ventilation et équipements"],["Détecteur de fumée, fourni et posé",45,"unité","Tableau et sécurité"],["Recherche de panne",55,"h","Dépannage"],["Dépannage avec déplacement",110,"forfait","Dépannage"]],"Plombier chauffagiste":[["Plancher chauffant hydraulique",75,"m²","Chauffage"],["Plomberie complète d’une salle de bain",2600,"forfait","Salle de bain et cuisine"],["Plomberie complète d’une cuisine",950,"forfait","Salle de bain et cuisine"],["Point d’eau, alimentation et évacuation",230,"unité","Tuyauterie"],["WC à poser, fourni et posé",420,"unité","Toilettes"],["WC suspendu avec bâti-support, fourni et posé",850,"unité","Toilettes"],["Remplacement mécanisme de chasse",95,"unité","Toilettes"],["Lavabo ou vasque, pose",180,"unité","Salle de bain et cuisine"],["Meuble vasque, pose",260,"unité","Salle de bain et cuisine"],["Évier, pose et raccordement",210,"unité","Salle de bain et cuisine"],["Baignoire, pose",420,"unité","Salle de bain et cuisine"],["Receveur de douche, pose",380,"unité","Salle de bain et cuisine"],["Paroi de douche, pose",220,"unité","Salle de bain et cuisine"],["Cabine de douche, pose",480,"unité","Salle de bain et cuisine"],["Mitigeur, remplacement hors fourniture",85,"unité","Robinetterie et raccordements"],["Mitigeur thermostatique, fourni et posé",260,"unité","Robinetterie et raccordements"],["Robinet d’arrêt, fourni et posé",75,"unité","Robinetterie et raccordements"],["Raccordement lave-linge ou lave-vaisselle",95,"unité","Robinetterie et raccordements"],["Chauffe-eau électrique 200 L, fourni et posé",850,"unité","Eau chaude"],["Chauffe-eau thermodynamique, fourni et posé",2900,"unité","Eau chaude"],["Groupe de sécurité, remplacement",120,"unité","Eau chaude"],["Chaudière gaz à condensation, fournie et posée",4200,"unité","Chauffage"],["Entretien de chaudière",120,"forfait","Chauffage"],["Radiateur à eau, pose et raccordement",260,"unité","Chauffage"],["Robinet thermostatique, fourni et posé",75,"unité","Chauffage"],["Désembouage du circuit",550,"forfait","Chauffage"],["Tube cuivre, fourni et posé",32,"ml","Tuyauterie"],["Tube multicouche ou PER, fourni et posé",20,"ml","Tuyauterie"],["Évacuation PVC, fournie et posée",28,"ml","Tuyauterie"],["Débouchage manuel",110,"forfait","Dépannage et fuites"],["Débouchage haute pression",260,"forfait","Dépannage et fuites"],["Recherche de fuite",190,"forfait","Dépannage et fuites"],["Réparation de fuite",130,"forfait","Dépannage et fuites"],["Réducteur de pression, fourni et posé",150,"unité","Robinetterie et raccordements"],["Dépose ancien sanitaire et évacuation",85,"unité","Salle de bain et cuisine"]],"Couvreur":[["Couverture tuiles mécaniques, fournie et posée",75,"m²","Couverture"],["Couverture tuiles plates, fournie et posée",115,"m²","Couverture"],["Couverture ardoise naturelle, fournie et posée",135,"m²","Couverture"],["Couverture bac acier, fournie et posée",58,"m²","Couverture"],["Couverture zinc à joint debout",140,"m²","Couverture"],["Dépose ancienne couverture et évacuation",18,"m²","Couverture"],["Écran de sous-toiture, fourni et posé",14,"m²","Couverture"],["Liteaux et contre-liteaux",13,"m²","Couverture"],["Remplacement de tuile ou ardoise",18,"unité","Entretien et réparations"],["Remaniement de toiture",38,"m²","Entretien et réparations"],["Démoussage et nettoyage",12,"m²","Entretien et réparations"],["Traitement hydrofuge",10,"m²","Entretien et réparations"],["Gouttière PVC, fournie et posée",32,"ml","Gouttières et zinguerie"],["Gouttière zinc, fournie et posée",52,"ml","Gouttières et zinguerie"],["Gouttière aluminium, fournie et posée",48,"ml","Gouttières et zinguerie"],["Descente d’eau pluviale zinc",45,"ml","Gouttières et zinguerie"],["Nettoyage de gouttière",8,"ml","Gouttières et zinguerie"],["Faîtage, réfection",58,"ml","Entretien et réparations"],["Rive, réfection",48,"ml","Gouttières et zinguerie"],["Noue zinc",75,"ml","Gouttières et zinguerie"],["Solin, réfection",62,"ml","Gouttières et zinguerie"],["Habillage planche de rive",42,"ml","Gouttières et zinguerie"],["Abergement de cheminée",420,"unité","Gouttières et zinguerie"],["Souche de cheminée, réfection",850,"unité","Entretien et réparations"],["Fenêtre de toit, pose avec raccord",480,"unité","Isolation, étanchéité et fenêtres de toit"],["Isolation par l’extérieur, type sarking",150,"m²","Isolation, étanchéité et fenêtres de toit"],["Étanchéité toit-terrasse bitume",68,"m²","Isolation, étanchéité et fenêtres de toit"],["Étanchéité toit-terrasse EPDM",78,"m²","Isolation, étanchéité et fenêtres de toit"],["Charpente traditionnelle, fournie et posée",120,"m²","Charpente"],["Remplacement de chevron",38,"ml","Entretien et réparations"],["Traitement de charpente",24,"m²","Charpente"],["Échafaudage, pose et dépose",14,"m²","Couverture"],["Bâchage d’urgence",380,"forfait","Entretien et réparations"]],"Menuisier":[["Terrasse bois ou composite, pose",60,"m²","Bois, escaliers et terrasses"],["Porte intérieure, pose bloc-porte",190,"unité","Portes"],["Porte intérieure, fournie et posée",360,"unité","Portes"],["Porte à galandage, fournie et posée",780,"unité","Portes"],["Porte d’entrée, pose",480,"unité","Portes"],["Porte de garage, pose",520,"unité","Portes"],["Porte de service, pose",320,"unité","Portes"],["Remplacement de serrure",140,"unité","Réglages et réparations"],["Fenêtre PVC, pose",230,"unité","Fenêtres et baies"],["Fenêtre bois ou aluminium, pose",280,"unité","Fenêtres et baies"],["Fenêtre PVC double vitrage, fournie et posée",620,"unité","Fenêtres et baies"],["Porte-fenêtre, pose",320,"unité","Fenêtres et baies"],["Baie coulissante, pose",550,"unité","Fenêtres et baies"],["Dépose ancienne menuiserie",60,"unité","Réglages et réparations"],["Volet roulant, pose",240,"unité","Volets"],["Volet battant, pose par paire",180,"unité","Volets"],["Motorisation de volet, pose",190,"unité","Volets"],["Pose cuisine équipée",190,"ml","Cuisines et rangements"],["Pose élément de cuisine",65,"unité","Cuisines et rangements"],["Pose plan de travail",85,"ml","Cuisines et rangements"],["Placard coulissant, pose",260,"unité","Cuisines et rangements"],["Dressing, pose",180,"ml","Cuisines et rangements"],["Meuble sur mesure",480,"ml","Cuisines et rangements"],["Étagère sur mesure",75,"ml","Cuisines et rangements"],["Escalier bois, pose",950,"unité","Bois, escaliers et terrasses"],["Garde-corps ou rampe, pose",130,"ml","Bois, escaliers et terrasses"],["Lambris, pose",32,"m²","Bois, escaliers et terrasses"],["Bardage bois, fourni et posé",95,"m²","Bois, escaliers et terrasses"],["Ossature bois",110,"m²","Bois, escaliers et terrasses"],["Plinthe bois, fournie et posée",14,"ml","Bois, escaliers et terrasses"],["Tablette ou habillage de fenêtre",45,"ml","Fenêtres et baies"],["Réglage de porte ou fenêtre",55,"unité","Réglages et réparations"],["Remplacement de vitrage",180,"m²","Réglages et réparations"]],"Façadier":[["Ravalement complet, enduit monocouche",48,"m²","Enduits et peinture"],["Peinture façade, deux couches",30,"m²","Enduits et peinture"],["Nettoyage haute ou basse pression",6,"m²","Nettoyage et préparation"],["Traitement anti-mousse",5,"m²","Nettoyage et préparation"],["Sous-enduit ou gobetis",16,"m²","Enduits et peinture"],["Enduit gratté ou taloché fin",42,"m²","Enduits et peinture"],["Enduit à la chaux, trois passes",72,"m²","Enduits et peinture"],["Enduit imperméabilisant",38,"m²","Enduits et peinture"],["Revêtement souple d’imperméabilité",40,"m²","Enduits et peinture"],["Piquage de l’ancien enduit",22,"m²","Nettoyage et préparation"],["Pose de treillis d’armature",10,"m²","Nettoyage et préparation"],["Traitement des fissures",22,"ml","Nettoyage et préparation"],["Rejointoiement de pierres",62,"m²","Enduits et peinture"],["Sablage ou hydrogommage",32,"m²","Nettoyage et préparation"],["Hydrofuge de façade",11,"m²","Enduits et peinture"],["Isolation extérieure polystyrène et enduit",140,"m²","Isolation et parements"],["Isolation extérieure laine de roche et enduit",165,"m²","Isolation et parements"],["Isolation extérieure fibre de bois et enduit",180,"m²","Isolation et parements"],["Bardage, fourni et posé",98,"m²","Isolation et parements"],["Parement pierre, fourni et posé",105,"m²","Isolation et parements"],["Modénature, bandeau ou encadrement",45,"ml","Détails et finitions"],["Appui de fenêtre, réfection",75,"ml","Détails et finitions"],["Reprise des tableaux de fenêtre",38,"ml","Détails et finitions"],["Baguette d’angle",9,"ml","Détails et finitions"],["Soubassement, enduit hydrofuge",46,"m²","Enduits et peinture"],["Peinture de débord de toit",32,"ml","Détails et finitions"],["Peinture de volet",75,"unité","Détails et finitions"],["Échafaudage, pose et dépose",14,"m²","Nettoyage et préparation"],["Protection des ouvertures",18,"unité","Nettoyage et préparation"]],"Paysagiste":[["Engazonnement",12,"m²","Pelouse"],["Dallage",45,"m²","Terrasses et allées"],["Taille",35,"h","Arbres, haies et plantations"],["Gazon en rouleau, fourni et posé",18,"m²","Pelouse"],["Gazon synthétique, fourni et posé",52,"m²","Pelouse"],["Préparation du sol et nivellement",7,"m²","Terrain, eau et évacuation"],["Décaissement et évacuation",22,"m²","Terrain, eau et évacuation"],["Tonte de pelouse",0.6,"m²","Pelouse"],["Débroussaillage",1.6,"m²","Terrain, eau et évacuation"],["Scarification",1.2,"m²","Pelouse"],["Taille de haie, deux faces et dessus",9,"ml","Arbres, haies et plantations"],["Plantation de haie, fournie",38,"ml","Arbres, haies et plantations"],["Plantation d’arbuste",28,"unité","Arbres, haies et plantations"],["Plantation d’arbre",140,"unité","Arbres, haies et plantations"],["Abattage d’arbre, moins de 10 m",420,"unité","Arbres, haies et plantations"],["Élagage d’arbre",260,"unité","Arbres, haies et plantations"],["Dessouchage",180,"unité","Arbres, haies et plantations"],["Massif, création et plantation",62,"m²","Arbres, haies et plantations"],["Paillage, fourni et posé",9,"m²","Arbres, haies et plantations"],["Toile de paillage",4,"m²","Arbres, haies et plantations"],["Terrasse bois sur lambourdes, pose",60,"m²","Terrasses et allées"],["Pavage, fourni et posé",85,"m²","Terrasses et allées"],["Allée gravier stabilisé",38,"m²","Terrasses et allées"],["Enrobé",42,"m²","Terrasses et allées"],["Bordure, fournie et posée",28,"ml","Terrasses et allées"],["Clôture grillage rigide, fournie et posée",68,"ml","Clôtures et murets"],["Clôture bois, fournie et posée",95,"ml","Clôtures et murets"],["Portail, pose",650,"unité","Clôtures et murets"],["Muret paysager",180,"ml","Clôtures et murets"],["Arrosage automatique",16,"m²","Terrain, eau et évacuation"],["Drainage",48,"ml","Terrain, eau et évacuation"],["Apport de terre végétale",58,"m³","Arbres, haies et plantations"],["Évacuation des déchets verts",45,"m³","Terrain, eau et évacuation"]],"Agent de nettoyage":[["Entretien",3,"m²","Entretien courant"],["Remise en état",6,"m²","Services et remises en état"],["Intervention",30,"h","Entretien courant"],["Nettoyage fin de chantier",6.5,"m²","Services et remises en état"],["Nettoyage de bureaux, par passage",1.2,"m²","Entretien courant"],["Nettoyage de parties communes",32,"h","Entretien courant"],["Nettoyage de logement avant état des lieux",5.5,"m²","Services et remises en état"],["Nettoyage de vitres, une face",3,"m²","Vitres"],["Nettoyage de vitres difficiles d’accès",5.5,"m²","Vitres"],["Nettoyage de vitrine",25,"forfait","Vitres"],["Décapage et mise en cire",9,"m²","Sols et textiles"],["Monobrosse et lustrage",4,"m²","Sols et textiles"],["Shampoing de moquette",5,"m²","Sols et textiles"],["Nettoyage de canapé",95,"unité","Sols et textiles"],["Nettoyage de matelas",65,"unité","Sols et textiles"],["Nettoyage haute pression extérieur",5,"m²","Extérieurs"],["Nettoyage de terrasse",4.5,"m²","Extérieurs"],["Nettoyage de parking",1.8,"m²","Extérieurs"],["Dégraissage de hotte",180,"unité","Services et remises en état"],["Désinfection de local",3.5,"m²","Services et remises en état"],["Débarras et évacuation",60,"m³","Services et remises en état"],["Enlèvement de graffiti",38,"m²","Extérieurs"],["Nettoyage après sinistre",18,"m²","Services et remises en état"],["Nettoyage de panneaux solaires",4.5,"m²","Extérieurs"],["Sortie et rentrée des conteneurs",8,"unité","Services et remises en état"],["Remplacement de consommables",15,"forfait","Services et remises en état"],["Repassage ou linge",28,"h","Sols et textiles"],["Grand ménage",34,"h","Entretien courant"],["Majoration dimanche ou nuit",45,"h","Entretien courant"]],"Multi-services":[["Petite rénovation, au m²",45,"m²","Petits travaux"],["Petits travaux",42,"h","Petits travaux"],["Demi-journée d’intervention",160,"forfait","Petits travaux"],["Journée d’intervention",310,"forfait","Petits travaux"],["Montage de meuble",45,"h","Pose et fixation"],["Fixation d’étagère ou tableau",35,"unité","Pose et fixation"],["Fixation de téléviseur au mur",85,"unité","Pose et fixation"],["Pose de tringle à rideaux",35,"unité","Pose et fixation"],["Pose de store",50,"unité","Pose et fixation"],["Pose de luminaire",45,"unité","Plomberie et électricité"],["Remplacement de robinet",85,"unité","Plomberie et électricité"],["Remplacement de joint ou siphon",65,"unité","Plomberie et électricité"],["Débouchage simple",90,"forfait","Plomberie et électricité"],["Remplacement de serrure",140,"unité","Portes, volets et vitres"],["Réglage de porte",45,"unité","Portes, volets et vitres"],["Réparation de volet",90,"unité","Portes, volets et vitres"],["Remplacement de vitre",120,"unité","Portes, volets et vitres"],["Rebouchage de trous",45,"forfait","Peinture, sols et murs"],["Retouche de peinture",38,"h","Peinture, sols et murs"],["Peinture en deux couches",24,"m²","Peinture, sols et murs"],["Pose de stratifié",20,"m²","Peinture, sols et murs"],["Pose de carrelage",40,"m²","Peinture, sols et murs"],["Pose de plinthes",8,"ml","Peinture, sols et murs"],["Réfection joint silicone",9,"ml","Peinture, sols et murs"],["Détecteur de fumée, fourni et posé",45,"unité","Plomberie et électricité"],["Petite maçonnerie",45,"h","Peinture, sols et murs"],["Tonte et entretien du jardin",35,"h","Extérieurs et nettoyage"],["Nettoyage de terrasse",4.5,"m²","Extérieurs et nettoyage"],["Nettoyage de gouttière",8,"ml","Extérieurs et nettoyage"],["Débarras et évacuation",60,"m³","Extérieurs et nettoyage"]],"Autre":[["Prestation au mètre carré",30,"m²","Prestations"],["Fourniture et pose",45,"m²","Prestations"],["Main-d’œuvre",40,"h","Prestations"],["Prestation au mètre linéaire",20,"ml","Prestations"],["Prestation au forfait",150,"forfait","Prestations"],["Demi-journée d’intervention",160,"forfait","Prestations"],["Journée d’intervention",310,"forfait","Prestations"],["Dépose de l’existant",15,"m²","Prestations"],["Préparation du support",12,"m²","Prestations"],["Finitions",38,"h","Prestations"]]}
@@ -393,7 +403,7 @@ function customerFields(c){
 function projectTerms(q,bill){
  const kinds=['Prestations de services','Livraisons de biens','Biens et services']
  return '<details class="details6"><summary>'+(bill?'Nature de l’opération et commande':'Dates, frais et conditions du devis')+'</summary><label>Nature de l’opération<select name="operation">'+kinds.map(t=>'<option '+(q?.operation===t?'selected':'')+'>'+t+'</option>').join('')+'</select></label>'+
- input('N° de bon de commande éventuel','orderNumber',q?.orderNumber||'','text','maxlength="80"')+(bill?'':input('Début prévisionnel','startDate',q?.startDate||'','date')+input('Durée estimée','duration',q?.duration||'','text','maxlength="60" placeholder="Ex. 3 jours ouvrés"')+input('Coût du devis et déplacements','fees',q?.fees||'','text','maxlength="200" placeholder="Précisez les frais et incluez-les dans les lignes"')+input('Précisions sur les travaux et déchets','waste',q?.waste||'','text','maxlength="400"'))+'</details>'
+ input('N° de bon de commande éventuel','orderNumber',q?.orderNumber||'','text','maxlength="80"')+(bill?'':input('Validité du devis (jours)','validity',q?.validity||state.details.validity||60,'number','min="1" max="365" step="1" required')+input('Début prévisionnel','startDate',q?.startDate||'','date')+input('Durée estimée','duration',q?.duration||'','text','maxlength="60" placeholder="Ex. 3 jours ouvrés"')+input('Coût du devis et déplacements','fees',q?.fees||'','text','maxlength="200" placeholder="Précisez les frais et incluez-les dans les lignes"')+input('Précisions sur les travaux et déchets','waste',q?.waste||'','text','maxlength="400"'))+'</details>'
 }
 function documentInfo(q){
  return [q.operation,q.orderNumber?'Commande n° '+q.orderNumber:'',!q.invoice&&q.startDate?'Début prévu le '+plainDate(q.startDate):'',!q.invoice&&q.duration?'Durée estimée · '+q.duration:'',!q.invoice&&q.fees,!q.invoice&&q.waste].filter(Boolean).map(x=>'<small>'+e(x)+'</small>').join('')
@@ -532,7 +542,7 @@ function askBuyer(i,next){
  })
 }
 // Deux appareils ont changé les paramètres : on réunit les deux sans rien retaper.
-const SETTING={address:'Adresse',siret:'SIRET',legal:'Forme juridique',register:'Immatriculation',vatNumber:'N° de TVA',insurance:'Assurance',iban:'IBAN',terms:'Conditions de règlement',mediator:'Médiateur',regime:'Régime de TVA',logo:'Logo',prices:'Prix',goal:'Objectif',tax:'TVA par défaut',remindMail:'E-mail de rappel',remindPush:'Notifications',remindBefore:'Délai de rappel',insuranceOff:'Décennale non concernée'}
+const SETTING={address:'Adresse',siret:'SIRET',legal:'Forme juridique',register:'Immatriculation',vatNumber:'N° de TVA',insurance:'Assurance',iban:'IBAN',terms:'Conditions de règlement',mediator:'Médiateur',regime:'Régime de TVA',logo:'Logo',prices:'Prix',goal:'Objectif',tax:'TVA par défaut',remindMail:'E-mail de rappel',remindPush:'Notifications',remindBefore:'Délai de rappel',insuranceOff:'Décennale non concernée',name:'Nom',trade:'Métier',phone:'Téléphone',mail:'E-mail affiché',payDays:'Délai de paiement',validity:'Validité des devis',studio:'Présentation avant / après'}
 async function storeSettings(data,next,again=0){
  const base=state.details,r=await post('/settings',{details:data,version:state.settingsVersion||0}).catch(()=>null)
  if(r?.status===409&&again<3){
@@ -544,10 +554,10 @@ async function storeSettings(data,next,again=0){
   if(clash.length&&!confirm('Aussi modifié sur un autre appareil : '+clash.map(k=>SETTING[k]||k).join(', ')+'. Garder ce que vous venez de saisir ici ?'))return
   for(const k of mine)if(listed[k])merged[k]=listed[k](base[k],there.details[k],data[k]);else if(data[k]===undefined)delete merged[k];else merged[k]=data[k]
   state.details=there.details;state.settingsVersion=there.settingsVersion
-  return storeSettings(merged,()=>{if(location.hash==='#/parametres'&&$('#settings')){settings();alert('Paramètres enregistrés, avec les changements faits sur votre autre appareil.')}else next()},again+1)
+  return storeSettings(merged,()=>{if(location.hash==='#/parametres'&&$('#settings')){settingsDraft=null;settings();alert('Paramètres enregistrés, avec les changements faits sur votre autre appareil.')}else next()},again+1)
  }
- if(!r?.ok)return alert('Enregistrement impossible. Vérifiez la connexion et la taille du logo.')
- state.settingsVersion=(await r.json()).version;state.details=data;remember().catch(()=>{});dialog.close();next()
+ if(!r?.ok)return alert(!r?'Pas de réseau : ces réglages ont besoin d’Internet. Votre saisie reste à l’écran, réessayez une fois reconnecté.':r.status===413?'Votre logo est trop lourd. Choisissez une image plus légère.':'Enregistrement impossible. Rechargez la page, puis réessayez.')
+ state.settingsVersion=(await r.json()).version;state.details=data;if(data.name)state.name=data.name;if(data.trade)state.trade=data.trade;$('#company').textContent=state.name+(state.demo?' · Démo':'');if(!state.demo)$('.user').textContent=state.name.slice(0,2).toUpperCase();remember().catch(()=>{});dialog.close();next()
 }
 // Rappels : ajouter un rendez-vous à l'agenda du téléphone, notifications, e-mail la veille.
 const CAL_ICON='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18M12 14v4M10 16h4"/></svg>'
@@ -623,7 +633,7 @@ function deleteAccount(){
   ev.preventDefault()
   const r=await post('/delete',{confirm:ev.target.elements.confirm.value}).catch(()=>null)
   if(!r?.ok)return alert((await r?.json().catch(()=>null))?.message||'Suppression impossible. Vérifiez la connexion.')
-  queue=[];await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');localStorage.removeItem('ctSpace');history.replaceState(null,'','/');location.reload()
+  queue=[];await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');dropDraft();localStorage.removeItem('ctSpace');history.replaceState(null,'','/');location.reload()
  }
 }
 async function linkDevice(){
@@ -673,9 +683,9 @@ function settings(){
  <input id="logoFile" type="file" accept="image/png,image/jpeg" hidden>
  <small>PNG ou JPEG · 400 Ko maximum · Proportions conservées</small>
  <p id="fileStatus" role="status"></p></section>
-</details>${fold('Mes informations','Forme juridique, adresse, SIRET','company')}<section class="orgBlock">${setFields(d,['legal','address','siret','register','vatNumber'])}
+</details>${fold('Mes informations','Nom, téléphone, adresse, SIRET','company')}<section class="orgBlock">${input('Nom de l’entreprise','name',state.name,'text','required maxlength="80"')}<label>Métier<select name="trade">${Object.keys(trades).map(t=>'<option '+(t===state.trade?'selected':'')+'>'+t+'</option>').join('')}</select></label>${input('Téléphone affiché sur vos documents','phone',d.phone||'','tel','maxlength="30" autocomplete="tel"')}${input('E-mail affiché sur vos documents','mail',d.mail||'','email','maxlength="180" placeholder="'+e(state.email)+'"')}${setFields(d,['legal','address','siret','register','vatNumber'])}
  <small>SIRET et adresse sont nécessaires pour valider une facture.</small></section></details>
- ${fold('Assurance et règlement','Décennale, IBAN, conditions, médiateur','shield')}<section class="orgBlock">${setFields(d,['insurance','iban','terms','mediator'])}</section></details>
+ ${fold('Assurance et règlement','Décennale, IBAN, conditions, médiateur','shield')}<section class="orgBlock">${setFields(d,['insurance','iban','terms','mediator'])}${input('Délai de paiement de vos factures (jours)','payDays',payDelay(),'number','min="0" max="60" step="1" required')}${input('Validité de vos devis (jours)','validity',d.validity||60,'number','min="1" max="365" step="1" required')}</section></details>
  ${fold('TVA','Régime et taux par défaut','percent')}<section class="orgBlock"> <label>Régime de TVA<select name="regime"><option value="">Je facture la TVA</option><option value="franchise" ${d.regime==='franchise'?'selected':''}>Franchise de TVA (art. 293 B)</option></select></label>
  <label>TVA par défaut<select name="tax">${vatOptions(d.tax??20)}</select></label>
 </section></details></div><small class="setNote">Faites vérifier vos mentions par votre comptable. Ces réglages s’appliquent aux devis et aux prochaines factures. Une facture validée garde les informations du jour de sa validation.</small>
@@ -702,14 +712,19 @@ function settings(){
  }catch{if(form.isConnected)$('#fileStatus').textContent='Fichier refusé. Choisissez une image PNG ou JPEG valide de 400 Ko maximum.'}
  finally{if(seq===id){ok.disabled=false;file.value=''}}
  }
+ if(settingsDraft){for(const [k,v] of Object.entries(settingsDraft))if(form.elements[k])form.elements[k].value=v;result.textContent='Vos changements ne sont pas encore enregistrés.'}
+ form.addEventListener('input',ev=>{if(ev.target.name&&ev.target.type!=='file')(settingsDraft??={})[ev.target.name]=ev.target.value;result.textContent='Changements à enregistrer.'})
  form.onsubmit=async ev=>{
  ev.preventDefault();if(ok.disabled)return
  const data={...state.details,...Object.fromEntries(new FormData(form)),logo}
  data.siret=(data.siret||'').replace(/\s/g,'')
  if(data.regime==='franchise')data.tax='0'
+ data.name=data.name.trim();if(!data.name)return alert('Indiquez le nom de votre entreprise.')
+ for(const [k,v] of Object.entries({name:state.name,trade:state.trade,phone:'',mail:'',payDays:'30',validity:'60'}))if(state.details[k]===undefined&&data[k]===v)delete data[k]
+ if(!confirmOdd(data))return
  if(d.logo&&!logo&&!confirm('Retirer le logo personnalisé des documents ?'))return
  ok.disabled=true
- try{await storeSettings(data,()=>{result.textContent='Paramètres enregistrés.';$('#fileStatus').textContent='';form.querySelector('.orgButtons .primary').innerHTML=icons[4]+(logo||state.demo?'Remplacer le logo':'Choisir un logo')})}
+ try{await storeSettings(data,()=>{settingsDraft=null;result.textContent='Paramètres enregistrés.';$('#fileStatus').textContent='';form.querySelector('.orgButtons .primary').innerHTML=icons[4]+(logo||state.demo?'Remplacer le logo':'Choisir un logo')})}
  catch{result.textContent='Enregistrement impossible. Vérifiez la connexion et le stockage local.'}
  finally{ok.disabled=false}
  }
@@ -721,7 +736,7 @@ function companyInfo(d=state.details){
 let version
 setInterval(async()=>{
  try{const current=await (await fetch('/version',{cache:'no-store'})).json()
- if(version&&current!==version&&!$('#undos button')&&!busy&&!dialog.open&&!$("canvas")&&!$('form'))location.reload()
+ if(version&&current!==version&&!$('#undos button')&&!busy&&!dialog.open&&!main.querySelector('canvas')&&!main.querySelector('form'))location.reload()
  version??=current
  }catch{}
 },ONLINE?300000:2000)
@@ -749,7 +764,7 @@ function finance(m=monthNow(),i=-1){
  const max=Math.max(1,...hist.flatMap(h=>[h.inc,h.out]))
  const opts=jobs.map((j,k)=>'<option value="'+k+'" '+(i===k?'selected':'')+'>'+e(j.client+' · '+j.title)+'</option>').join('')
  const selected=()=>finance($('#period').value,+$('#scope').value)
- render(title('Finances',state.demo?'Démo · Données fictives':'Suivi des règlements et des dépenses',btn(icons[0]+'Ajouter',jobs.length?'cashForm()':'newJob()','pill'))+`
+ render((i<0?'':back(e(jobs[i].title),'openJob('+i+')'))+title('Finances',state.demo?'Démo · Données fictives':'Suivi des règlements et des dépenses',btn(icons[0]+'Ajouter',jobs.length?'cashForm()':'newJob()','pill'))+`
  <div class="filters"><label>Période<input id="period" type="month" min="1001-01" max="${monthNow()}" value="${m}"></label><label>Chantier<select id="scope"><option value="-1">Tous les chantiers</option>${opts}</select></label></div>
  <div class="grid"><div><h2>Flux du mois <span>${labelMonth(m)}</span></h2><section>${strip(s)}<article><div>Encaissement moyen<small>Par versement reçu ce mois</small></div><b>${s.avg}</b></article><article><div>Moyenne mensuelle encaissée<small>6 mois, mois affiché et mois à zéro inclus</small></div><b>${money(Math.round(sum(hist.map(h=>h.inc))/6))}</b></article></section>
  <h2>Évolution sur 6 mois</h2><section class="trend"><small><i></i> Encaissé　<i></i> Dépensé</small>${hist.map(h=>`<button onclick="finance('${h.key}',${i})" title="${money(h.out)} de dépenses"><span>${labelMonth(h.key,true)}</span><div><u style="width:${100*h.inc/max}%"></u><u style="width:${100*h.out/max}%"></u></div><b>${money(h.inc)}</b></button>`).join('')}</section></div>
@@ -765,13 +780,18 @@ function removeCash(i,k){
 function cashForm(){
  if(reserved('cash'))return
  const m=$('#period').value,i=+$('#scope').value
- popup('Ajouter un mouvement',`<form id="cash"><label>Chantier<select required name="job">${$('#scope').innerHTML.replace(/<option[^>]*>Tous les chantiers<\/option>/,'<option value="">Choisir un chantier</option>')}</select></label><label>Opération<select name="kind" onchange="this.form.elements.cost.disabled=this.value!==&quot;-1&quot;;this.form.elements.cost.parentElement.hidden=this.value!==&quot;-1&quot;"><option value="1">Encaissement</option><option value="-1">Dépense</option></select></label><label>Catégorie<select name="cat"><option>Autres</option><option>Matériaux</option><option>Transport</option><option>Outillage</option><option>Sous-traitance</option></select></label>${input('Libellé','text','','text','required maxlength="60" placeholder="Acompte, matériaux…"')}<label hidden>Coût HT (€) · facultatif<input name="cost" disabled type="number" step="0.01" min="0"></label>${input('Montant en euros','val','','text','inputmode="decimal" required')}${input('Date','date',m===monthNow()?dateKey():m+'-01','date','required min="1001-01-01" max="'+dateKey()+'"')}<button class="wide">Enregistrer</button></form>`)
+ popup('Ajouter un mouvement',`<form id="cash"><label>Chantier<select required name="job">${$('#scope').innerHTML.replace(/<option[^>]*>Tous les chantiers<\/option>/,'<option value="">Choisir un chantier</option>')}</select></label><label>Opération<select name="kind" onchange="this.form.elements.cost.disabled=this.value!==&quot;-1&quot;;this.form.elements.cost.parentElement.hidden=this.value!==&quot;-1&quot;"><option value="1">Encaissement</option><option value="-1">Dépense</option></select></label><label>Catégorie<select name="cat"><option>Autres</option><option>Matériaux</option><option>Transport</option><option>Outillage</option><option>Sous-traitance</option></select></label><label id="cashBill" hidden>Facture réglée<select name="invoice"></select></label>${input('Libellé','text','','text','required maxlength="60" placeholder="Acompte, matériaux…"')}<label hidden>Coût HT (€) · facultatif<input name="cost" disabled type="number" step="0.01" min="0"></label>${input('Montant en euros','val','','text','inputmode="decimal" required')}${input('Date','date',m===monthNow()?dateKey():m+'-01','date','required min="1001-01-01" max="'+dateKey()+'"')}<button class="wide">Enregistrer</button></form>`)
+ const cf=$('#cash'),bills=()=>{const j=jobs[cf.elements.job.value],list=cf.elements.kind.value==='1'&&j?j.docs.filter(q=>Core.left(j,q)>0):[];$('#cashBill').hidden=!list.length;cf.elements.invoice.innerHTML='<option value="">Aucune, autre encaissement</option>'+list.map(q=>'<option value="'+e(q.id)+'">'+e(q.id)+' · reste '+money(Core.left(j,q))+'</option>').join('')}
+ cf.elements.job.addEventListener('change',bills);cf.elements.kind.addEventListener('change',bills);bills()
+ cf.elements.invoice.onchange=ev=>{const j=jobs[cf.elements.job.value],q=j?.docs.find(q=>q.id===ev.target.value);if(q){cf.elements.text.value='Règlement '+q.id;cf.elements.val.value=(Core.left(j,q)/100).toFixed(2).replace('.',',')}}
  $('#cash').onsubmit=ev=>{
  ev.preventDefault();const d=Object.fromEntries(new FormData(ev.target)),val=Math.round(Number(d.val.replace(',','.'))*100)*Number(d.kind)
  if(!/^\d{1,8}([.,]\d{1,2})?$/.test(d.val)||!val||!d.text.trim())return alert('Indiquez un libellé et un montant positif avec deux décimales au maximum.')
+ const paid=val>0&&d.invoice?jobs[d.job].docs.find(q=>q.id===d.invoice):null
+ if(paid&&val>Core.left(jobs[d.job],paid))return alert('Il reste '+money(Core.left(jobs[d.job],paid))+' à régler sur '+paid.id+'.')
  const costHT=val<0&&d.cost?Math.round(Number(d.cost)*100):null
  if(costHT!=null&&costHT> -val)return alert('Le coût HT dépasse la dépense.')
- save(()=>{if(state.demo)jobs[0].exampleDate??=dateKey();(jobs[d.job].cash??=[]).push({text:d.text,cat:d.cat,date:d.date,val,costHT})},()=>finance(d.date.slice(0,7),i===+d.job?i:-1))
+ save(()=>{if(state.demo)jobs[0].exampleDate??=dateKey();(jobs[d.job].cash??=[]).push({text:d.text,cat:d.cat,date:d.date,val,costHT,...(paid?{invoice:paid.id}:{})})},()=>finance(d.date.slice(0,7),i===+d.job?i:-1))
  }
 }
 $('nav').insertAdjacentHTML('beforeend','<div tabindex="0" role="button" onclick="finance()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3v18h18M8 16v-4m5 4V5m5 11V9"/></svg>Finances</div><div class="settingsNav" tabindex="0" role="button" onclick="settings()"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M10 2h4l.7 2.6 2 .9 2.4-1.1 2 3.5-1.9 1.9v4.4l1.9 1.9-2 3.5-2.4-1.1-2 .9L14 22h-4l-.7-2.6-2-.9-2.4 1.1-2-3.5 1.9-1.9V9.8L2.9 7.9l2-3.5 2.4 1.1 2-.9Z"/><circle cx="12" cy="12" r="3.5"/></svg>Paramètres</div>')
@@ -822,12 +842,15 @@ function chooseJob(fn){if(!jobs.length)return newJob();popup('Choisir un chantie
 function jobForm(i=-1,clientIndex=-1,thenAction=-1){
  const j=jobs[i]||{},c=jobs[clientIndex]||j
  const entry=(k,t,v,req=true)=>input(t,k,v||'','text','maxlength="110" '+(req?'required':''))
- formBox(i<0?'Nouveau chantier':'Modifier le chantier',entry('title','Chantier',j.title)+entry('client','Client',c.client)+entry('address','Adresse du chantier',j.address)+
- '<div class="pair">'+entry('phone','Téléphone',c.phone,false)+input('E-mail','email',c.email,'email','maxlength="120"')+'</div>'+entry('source','Origine du contact',c.source,false)+customerFields(c)+input('Avancement (%)','percent',j.percent||0,'number','required min="0" max="100"')+'<label class="stopChoice"><input name="stopped" type="checkbox" value="yes" '+(j.stopped?'checked':'')+'><span>Chantier arrêté<small>Décocher pour reprendre au même avancement.</small></span></label>',i<0?'Créer le chantier':'Enregistrer',v=>{
+ formBox(i<0?'Nouveau chantier':'Modifier le chantier',entry('title','Chantier',j.title)+input('Client','client',c.client||'','text','maxlength="110" required list="clientNames" autocomplete="off"')+clientList()+entry('address','Adresse du chantier',j.address)+
+ '<div class="pair">'+input('Téléphone','phone',c.phone||'','tel','maxlength="25" '+phoneRule)+input('E-mail','email',c.email,'email','maxlength="120"')+'</div>'+entry('source','Origine du contact',c.source,false)+customerFields(c)+input('Avancement (%)','percent',j.percent||0,'number','required min="0" max="100"')+'<label class="stopChoice"><input name="stopped" type="checkbox" value="yes" '+(j.stopped?'checked':'')+'><span>Chantier arrêté<small>Décocher pour reprendre au même avancement.</small></span></label>',i<0?'Créer le chantier':'Enregistrer',v=>{
  if(['client','title','address'].some(k=>!v[k].trim()))return alert('Indiquez un chantier, un client et une adresse.')
  v.percent=Number(v.percent);v.stopped=v.stopped==='yes';v.buyerSiren=(v.buyerSiren||'').replace(/\s/g,'');v.buyerAbroad=v.customerType==='abroad'?'oui':'';if(v.buyerAbroad){v.customerType='pro';v.buyerSiren=''}if(v.customerType!=='pro'){v.vatId='';v.buyerSiren=''}
+ v.client=v.client.trim()
+ const same=i<0&&clientIndex<0?knownClient(v.client):null,link=same&&confirm('« '+same.client+' » est déjà dans vos clients. Rattacher ce chantier à ce client ?')?same:null
+ if(link)for(const k of ['phone','email','source','customerType','vatId','buyerSiren','billingAddress','buyerAbroad'])v[k]||=link[k]||''
  const uid=i<0?crypto.randomUUID():j.uid
- save(()=>{if(i<0)jobs.push({...v,uid,clientId:c.clientId||crypto.randomUUID(),notes:[],photos:[],dims:[],docs:[]});else Object.assign(j,v)},()=>{const target=jobs.findIndex(x=>x.uid===uid);if(thenAction<0)return openJob(target);select(target);if(thenAction<3)sheet();action(thenAction)})
+ save(()=>{if(i<0)jobs.push({...v,uid,clientId:link?(link.clientId??=crypto.randomUUID()):c.clientId||crypto.randomUUID(),notes:[],photos:[],dims:[],docs:[]});else{Object.assign(j,v);if(j.clientId)for(const o of jobs)if(o!==j&&o.clientId===j.clientId)for(const k of ['client','phone','email','source'])o[k]=v[k]||''}},()=>{const target=jobs.findIndex(x=>x.uid===uid);if(thenAction<0)return openJob(target);select(target);if(thenAction<3)sheet();action(thenAction)})
  })
 }
 let directory6={q:'',order:'az',size:10,page:1,open:null}
@@ -880,7 +903,7 @@ function clients(){
 
 function contact(i){
  const c=jobs[i]
- formBox('Coordonnées',input('Client','client',c.client,'text','required')+input('Téléphone','phone',c.phone,'tel')+input('E-mail','email',c.email,'email')+input('Origine du contact','source',c.source),'Enregistrer',v=>save(()=>jobs.filter(j=>j===c||c.clientId&&j.clientId===c.clientId).forEach(j=>Object.assign(j,v)),clients))
+ formBox('Coordonnées',input('Client','client',c.client,'text','required')+input('Téléphone','phone',c.phone,'tel',phoneRule)+input('E-mail','email',c.email,'email')+input('Origine du contact','source',c.source),'Enregistrer',v=>!v.client.trim()?alert('Indiquez le nom du client.'):save(()=>jobs.filter(j=>j===c||c.clientId&&j.clientId===c.clientId).forEach(j=>Object.assign(j,v)),clients))
 }
 function visits(){
  return jobs.flatMap((j,i)=>[...(j.when?[{when:j.when,task:j.task}]:j.time&&state.demo&&!j.visits?[{when:dateKey()+'T'+j.time,task:j.task}]:[]),...(j.visits||[])].map((v,k)=>({...v,i,k}))).sort((a,b)=>a.when.localeCompare(b.when))
@@ -889,8 +912,9 @@ function visitForm(i=idx,k=-1,date=dateKey()){
  if(!jobs.length)return newJob()
  if(k<0&&reserved('visits'))return
  const j=jobs[i]||jobs[0],v=visits().find(x=>x.i===i&&x.k===k)
- formBox(v?'Modifier la visite':'Nouveau rendez-vous','<label>Chantier<select name="i" '+(v?'disabled':'')+'>'+options(jobs.map(x=>x.client+' · '+x.title),i)+'</select></label>'+input('Objet','task',v?.task||'Relevé de cotes','text','required maxlength="90"')+input('Date et heure','when',v?.when||date+'T09:00','datetime-local','required')+(v?btn('Retirer ce rendez-vous','event.preventDefault();cancelVisit('+i+','+k+')','link'):''),'Enregistrer',data=>{
+ formBox(v?'Modifier le rendez-vous':'Nouveau rendez-vous','<label>Chantier<select name="i" required '+(v?'disabled':'')+'>'+(i<0&&jobs.length>1?'<option value="">Choisir un chantier</option>':'')+options(jobs.map(x=>x.client+' · '+x.title),i)+'</select></label>'+input('Objet','task',v?.task||'Relevé de cotes','text','required maxlength="90"')+input('Date et heure','when',v?.when||date+'T09:00','datetime-local','required')+(v?btn('Retirer ce rendez-vous','event.preventDefault();cancelVisit('+i+','+k+')','link'):''),'Enregistrer',data=>{
  const a=Number(data.i??i)
+ if(data.when!==v?.when&&data.when<dateKey()&&!confirm('Cette date est passée. Enregistrer quand même ?'))return
  save(()=>{const h=jobs[a],items=visits().filter(x=>x.i===a).sort((a,b)=>a.k-b.k).map(({task,when,uid})=>({task,when,uid}));items[k<0?items.length:k]={task:data.task,when:data.when,uid:v?.uid};h.visits=items;delete h.when},()=>calendar(data.when.slice(0,10)))
  })
 }
@@ -921,9 +945,12 @@ function calendar(daySelected=dateKey()){
 
 
 function todayList(){
- const arr=visits().filter(v=>v.when.startsWith(dateKey()))
- return '<h2>Rendez-vous <span>'+arr.length+' prévus</span></h2><section>'+ (arr.map((v,k)=>{let j=jobs[v.i],open='openJob('+v.i+')',sub=e(j.client+' · '+j.address.split(', ').at(-1))
- return k?row(e(v.when.slice(11)+' · '+v.task),sub,open):'<article class="hero guide"><div><time>'+v.when.slice(11)+'</time><strong>'+e(v.task)+'</strong><small>'+sub+'</small>'+btn('Voir le chantier '+icons[1],open,'btn')+'</div>'+tiles+'</article>'}).join('')||btn('Planifier une visite','visitForm(0)','link'))+'</section>'
+ // Le prochain rendez-vous est mis en avant ; ceux qui sont passés depuis plus d'une heure descendent.
+ const limit=dateKey()+'T'+new Date(Date.now()-36e5).toLocaleTimeString('fr-FR',{timeZone:'Europe/Paris',hour:'2-digit',minute:'2-digit'}),early=new Date(Date.now()-36e5).toLocaleDateString('sv-SE',{timeZone:'Europe/Paris'})<dateKey()
+ const all=visits().filter(v=>v.when.startsWith(dateKey())),past=v=>!early&&v.when<limit,next=all.filter(v=>!past(v)),done=all.filter(past)
+ const line=v=>{const j=jobs[v.i];return [e(v.when.slice(11)+' · '+v.task),e(j.client+' · '+j.address.split(', ').at(-1)),'openJob('+v.i+')']}
+ const hero=v=>{const [,sub,open]=line(v);return '<article class="hero guide"><div><time>'+v.when.slice(11)+'</time><strong>'+e(v.task)+'</strong><small>'+sub+'</small>'+btn('Voir le chantier '+icons[1],open,'btn')+'</div>'+tiles+'</article>'}
+ return '<h2>Rendez-vous <span>'+(next.length?next.length+' à venir':done.length?'Terminé pour aujourd’hui':'Aucun aujourd’hui')+'</span></h2><section>'+(all.length?(next.length?hero(next[0]):'')+next.slice(1).map(v=>row(...line(v))).join('')+done.map(v=>'<div class="past8">'+row(...line(v))+'</div>').join(''):btn('Planifier un rendez-vous','visitForm(-1)','link'))+'</section>'
 }
 function overview(){
  if(!state)return welcome()
@@ -975,7 +1002,7 @@ function invoice(i,k){
  const j=jobs[i],q=j.docs[k],p=Core.progress(j,q)
  if(!['Accepté','Facturé'].includes(q.status))return
  const kinds=p.billed?[['solde','Solde · tout ce qui reste'],['situation','Situation · avancement cumulé des travaux'],['acompte','Acompte · % du devis']]:[['totale','Facture totale'],['acompte','Acompte · % du devis'],['situation','Situation · avancement des travaux']]
- prepare(i,'Créer une facture','<p>'+e(q.id)+' · Reste à facturer '+money(p.rest)+'</p>','<label>Type de facture<select name="kind">'+kinds.map(([v,t])=>'<option value="'+v+'">'+t+'</option>').join('')+'</select></label>'+percentInput(30)+input('Date de la prestation','done',dateKey(),'date','required')+input('Date limite de paiement','due',afterDays(30),'date','required min="'+dateKey()+'"')+'<label>Retenue de garantie<select name="retention"><option value="0">Aucune</option><option value="5">5 %</option></select></label>',
+ prepare(i,'Créer une facture','<p>'+e(q.id)+' · Reste à facturer '+money(p.rest)+'</p>','<label>Type de facture<select name="kind">'+kinds.map(([v,t])=>'<option value="'+v+'">'+t+'</option>').join('')+'</select></label>'+percentInput(30)+input('Date de la prestation','done',dateKey(),'date','required min="'+afterDays(-3650)+'" max="'+afterDays(366)+'"')+input('Date limite de paiement','due',afterDays(payDelay()),'date','required min="'+dateKey()+'"')+'<label>Retenue de garantie<select name="retention"><option value="0">Aucune</option><option value="5">5 %</option></select></label>',
  d=>newBill(j,{kind:d.kind,quote:q.uid,source:q.id,service:q.service,reverse:Boolean(q.reverse),due:d.due,done:d.done,retention:Number(d.retention),...(['acompte','situation'].includes(d.kind)?{value:Number(d.value)}:{})}))
 }
 function creditNote(i,k){
@@ -1026,15 +1053,15 @@ function pay(i,k){
 }
 
 function toolsBox(){
- return '<h2>Outils du chantier</h2><section>'+row('Croquis et annotations','Dessiner ou annoter une photo','sketch()')+row('Matériaux et achats','Estimer les quantités et préparer la liste','materials()')+row('Temps passé',num(sum((job.hours||[]).map(x=>x.h)))+' h enregistrées','hours()')+row('Studio avant / après','Créer un visuel à télécharger','studio()')+'</section>'
+ return '<h2>Outils du chantier</h2><section>'+row('Croquis et annotations','Dessiner ou annoter une photo','sketch()')+row('Matériaux et achats','Estimer les quantités et préparer la liste','materials()')+row('Temps passé',num(sum((job.hours||[]).map(x=>x.h)))+' h enregistrées','hours()')+row('Avant / après','Une image à votre logo, prête à publier','studio()')+'</section>'
 }
 function hours(){
- formBox('Temps de travail',(job.hours||[]).map(x=>'<p>'+plainDate(x.date)+' · '+num(x.h)+' h</p>').join('')+input('Jour','date',dateKey(),'date','required')+input('Durée (heures)','h','','number','required step="0.01" min="0.01" max="24"'),'Ajouter',d=>save(()=>(job.hours??=[]).push({...d,h:Number(d.h)}),sheet))
+ formBox('Temps de travail',(job.hours||[]).map((x,k)=>'<div class="lineRow"><span>'+plainDate(x.date)+' · '+num(x.h)+' h</span>'+btn(icons[11],'event.preventDefault();dropHour('+k+')','plain')+'</div>').join('')+input('Jour','date',dateKey(),'date','required max="'+dateKey()+'"')+input('Durée (heures)','h','','number','required step="0.01" min="0.01" max="24"'),'Ajouter',d=>save(()=>(job.hours??=[]).push({...d,h:Number(d.h)}),sheet))
 }
 function materials(){linkTo('chantiers/'+(idx+1)+'/materiaux');
 
  const t=total(job.dims),items=job.items||[]
- render(back('Chantier','sheet()')+title('Matériaux',e(job.title)+' · '+num(t)+' m²')+`<div class="grid"><section class="edit"><label>Calcul<select id="type"><option>Carrelage</option><option>Peinture</option><option>Conditionnement au m²</option></select></label><div id="variables"></div><output id="result"></output>${btn('Ajouter à la liste','addItem()','wide')}<small>Valeurs indicatives à adapter aux produits et aux découpes.</small></section><div><h2>Liste d’achats</h2><section>${items.map((x,k)=>row((x.ok?'✓ ':'')+e(x.name),x.ok?'Acheté':'À acheter','toggleItem('+k+')')).join('')}${btn('+ Article libre','freeItem()','link')}</section></div></div>`)
+ render(back('Chantier','sheet()')+title('Matériaux',e(job.title)+' · '+num(t)+' m²')+`<div class="grid"><section class="edit"><label>Calcul<select id="type"><option>Carrelage</option><option>Peinture</option><option>Conditionnement au m²</option></select></label><div id="variables"></div><output id="result"></output>${btn('Ajouter à la liste','addItem()','wide')}<small>Valeurs indicatives à adapter aux produits et aux découpes.</small></section><div><h2>Liste d’achats</h2><section>${items.map((x,k)=>'<div class="lineRow'+(x.ok?' done':'')+'"><button class="buy" onclick="toggleItem('+k+')"><b>'+(x.ok?'✓ ':'')+e(x.name)+'</b><small>'+(x.ok?'Acheté':'À acheter · toucher quand c’est fait')+'</small></button>'+btn(icons[11],'dropItem('+k+')','plain')+'</div>').join('')}${btn('+ Article libre','freeItem()','link')}</section></div></div>`)
  const fields=[[['Longueur du carreau (cm)',60],['Largeur (cm)',60],['Carreaux par boîte',4],['Pertes (%)',10]],[['Rendement (m²/L)',10],['Couches',2],['Litres par pot',5]],[['Surface par paquet (m²)',2],['Pertes (%)',10]]]
  const calc=()=>{
  let [s,a,b,c,d]=Array.from(document.querySelectorAll('#variables input'),x=>Number(x.value))
@@ -1047,7 +1074,7 @@ function materials(){linkTo('chantiers/'+(idx+1)+'/materiaux');
  $('#variables').innerHTML=[['Surface (m²)',t],...fields[type]].map(([l,x])=>input(l,'v',x,'number','required min="'+(l.includes('Pertes')?0:/Couches|boîte/.test(l)?1:0.0001)+'" step="'+(/Couches|boîte/.test(l)?1:'any')+'"')).join('');calc()}
  $('#variables').oninput=calc;$('#type').selectedIndex=state.trade==='Peintre'?1:0;$('#type').onchange()
 }
-function addItem(){let value=$('#result').textContent;if(value)save(()=>(job.items??=[]).push({name:$('#type').value+' · '+value}),materials)}
+function addItem(){const value=$('#result').textContent,type=$('#type').selectedIndex,typed=[...document.querySelectorAll('#variables input')].map(x=>x.value);if(!value)return toast('Indiquez une surface et des valeurs positives.');save(()=>(job.items??=[]).push({name:$('#type').value+' · '+value}),()=>{materials();$('#type').selectedIndex=type;$('#type').onchange();document.querySelectorAll('#variables input').forEach((x,n)=>x.value=typed[n]);$('#variables').oninput();toast('Ajouté à la liste')})}
 function toggleItem(i){save(()=>job.items[i].ok=!job.items[i].ok,materials)}
 function freeItem(){formBox('Article',input('Article et quantité','name','','text','required'),'Ajouter',d=>save(()=>(job.items??=[]).push(d),materials))}
 async function photoSource(src){if(isRef(src))try{src=await fileUrl(src)}catch(err){alert('Photo indisponible sans réseau.');throw err}return new Promise((ok,fail)=>{let im=new Image();im.onload=()=>ok(im);im.onerror=fail;im.src=src})}
@@ -1070,10 +1097,11 @@ async function sketch(i=-1){
  const point=ev=>[ev.offsetX*c.width/c.clientWidth,ev.offsetY*c.height/c.clientHeight]
  c.onpointerdown=ev=>{
  if(start)return
+ if($('#tool').selectedIndex===3&&!$('#label').value.trim())return toast('Écrivez d’abord le texte à placer.')
  c.setPointerCapture(ev.pointerId);history.push(ctx.getImageData(0,0,c.width,c.height));if(history.length>8)history.shift()
  ctx.lineWidth=6;ctx.strokeStyle=ctx.fillStyle=$('#ink').value;ctx.lineCap='round'
  start=point(ev);ctx.beginPath();ctx.moveTo(...start)
- if($('#tool').selectedIndex===3){ctx.font='bold 44px Arial';ctx.fillText($('#label').value,...start);start=null}
+ if($('#tool').selectedIndex===3){ctx.font='bold 44px Arial';const t=$('#label').value.trim(),w=Math.min(c.width-24,ctx.measureText(t).width);ctx.fillText(t,Math.max(12,Math.min(start[0],c.width-w-12)),Math.max(46,Math.min(start[1],c.height-14)),c.width-24);start=null}
  }
  c.onpointermove=ev=>{
  if(!start)return
@@ -1083,22 +1111,6 @@ async function sketch(i=-1){
  }
  c.onpointerup=c.onpointercancel=()=>start=null
 }
-async function studio(){
- if(job.photos.length<2)return popup('Avant / après','<p>Ajoutez deux photos au chantier pour préparer votre publication.</p>'+btn('Ajouter une photo','photo()','wide'))
- linkTo('chantiers/'+(idx+1)+'/studio');const opts=options(job.photos.map((_,k)=>'Photo '+(k+1)),-1)
- render(back('Fiche chantier','sheet()')+title('Studio','Montage carré · 1 080 × 1 080 px')+`<div class="grid"><div><div class="pair"><label>Avant<select id="before">${opts}</select></label><label>Après<select id="after">${opts}</select></label></div><label>Texte de publication<textarea rows="4">${e('Avant / après · '+job.title+'\nUne réalisation '+state.name+'. Contactez-nous pour votre projet.')}</textarea></label>${btn('Copier le texte',"navigator.clipboard.writeText($('textarea').value)",'link')}${btn('Télécharger le montage',"imageDownload($('canvas'),'Carneteo-avant-apres')",'wide')}<small>Vérifiez les autorisations et les informations visibles avant de publier.</small></div><canvas width="1080" height="1080"></canvas></div>`)
- const c=$('canvas'),ctx=c.getContext('2d')
- async function draw(){
- ctx.fillStyle='#0d2949';ctx.fillRect(0,0,1080,1080)
- for(let [k,id] of ['#before','#after'].entries()){
- let im=await photoSource(job.photos[$(id).value]),s=Math.max(536/im.width,928/im.height)
- ctx.drawImage(im,(im.width-536/s)/2,(im.height-928/s)/2,536/s,928/s,k*544,0,536,928)
- ctx.fillStyle='#0d2949';ctx.fillRect(24+k*544,24,185,67);ctx.fillStyle='white';ctx.font='bold 36px Arial';ctx.fillText(k?'APRÈS':'AVANT',50+k*544,70)
- }
- ctx.font='bold 58px Arial';ctx.fillText(state.name,40,1022,1000)
- }
- $('#before').selectedIndex=1;$('#before').onchange=$('#after').onchange=draw;await draw()
-}
 function extraFinance(m,i){
  const hist=movements().filter(v=>v.date.startsWith(m)&&(i===-1||i===v.i))
  const cats=new Map()
@@ -1106,7 +1118,7 @@ function extraFinance(m,i){
  const s=stats(hist),last=stats(monthly(shiftMonth(m,-12),i)),goal=Number(state.details.goal||0)
  return '<h2>Analyse mensuelle</h2><section><article><div>Encaissé un an plus tôt<small>'+labelMonth(shiftMonth(m,-12))+'</small></div>'+money(last.inc)+'</article>'+
  (i<0&&!state.demo?'<article><div>Objectif mensuel<small>'+(goal?money(goal)+' · '+Math.round(s.inc*100/goal)+' %':'À définir')+'</small></div>'+btn('Modifier','goalForm()','plain')+'</article>':'')+
- [...cats].map(([k,v])=>'<article><div>'+e(k)+'</div>'+money(v)+'</article>').join('')+'</section>'+btn('Exporter les mouvements CSV','exportCash()','link')+
+ [...cats].map(([k,v])=>'<article><div>'+e(k)+'</div>'+money(v)+'</article>').join('')+'</section>'+btn('Exporter les mouvements du mois (CSV)','exportCash()','link')+btn('Exporter les factures de l’année (CSV)','exportBills()','link')+
  (i>=0?btn('Estimer le coût du temps','estimate()','link'):'')
 }
 function goalForm(){let m=$('#period').value;formBox('Objectif mensuel',input('Encaissements visés (€)','value',Number(state.details.goal||0)/100,'number','min="0" step=".01" required'),'Enregistrer',v=>storeSettings({...state.details,goal:Math.round(Number(v.value)*100)},()=>finance(m)))}
@@ -1148,6 +1160,7 @@ async function sendAll(){
  const want=refsOf(jobs);let left=0,full=false
  for(const key of await todoFiles()){
   const id=key.slice(key.indexOf('|')+1)
+  if(!want.has(id)&&undoable.has(id))continue
   if(!want.has(id)){await fileBox('readwrite',(f,t)=>{f.delete(key);t.delete(key)}).catch(()=>{});continue}
   if(full){left++;continue}
   const file=await fileBox('readonly',f=>f.get(key)).catch(()=>null);if(!file?.data)continue
@@ -1303,7 +1316,7 @@ async function flush(){
  if(!queue.length)return false
  if(!await sendFiles()){offline=true;statusBar();return false}
  let r
- try{r=await post('/sync',{revision:state.revision,batches:queue})}catch{}
+ try{r=await post('/sync',{revision:state.revision,batches:queue},20000)}catch{}
  if(!r||r.status>=500){offline=true;statusBar();return false}
  offline=false
  if(r.status===401){expired=true;statusBar();return false}
@@ -1337,7 +1350,7 @@ async function persist(){
 }
 // Envoie ce qui attend et récupère les changements des autres appareils, jamais pendant une saisie.
 async function refresh(){
- if(busy||expired||!state||!routeReady||document.hidden||dialog.open||$('form')||$('canvas')||$('#undos button'))return
+ if(busy||expired||!state||!routeReady||document.hidden||typing()||$('#undos button'))return
  busy=true
  let changed=false
  try{
@@ -1348,7 +1361,7 @@ async function refresh(){
   if(!queue.length&&filesLeft&&Date.now()-(refresh.files||0)>300000){refresh.files=Date.now();await sendFiles();statusBar()}
   if(queue.length)changed=await flush()||changed
   else{
-   const get=url=>fetch(API+url,{headers:{authorization:localStorage.ct}}),was=offline
+   const get=url=>fetch(API+url,{headers:{authorization:localStorage.ct},signal:AbortSignal.timeout(20000)}),was=offline
    const r=await get('/rev').catch(()=>null)
    if(!r||r.status>=500)offline=true
    else if(r.status===401){offline=false;expired=true}
@@ -1357,14 +1370,14 @@ async function refresh(){
     const rev=await r.json(),mode=state.access?.state;setAccess(rev.access);if(mode!==state.access?.state){await remember().catch(()=>{});statusBar()}
      if(rev.revision!==state.revision||rev.settingsVersion!==state.settingsVersion){
      const full=await get('/data')
-     if(full.ok){const d=await full.json();state.revision=d.revision;state.settingsVersion=d.settingsVersion;state.details=d.details;adopt(d.jobs);await remember().catch(()=>{});changed=true}
+     if(full.ok&&!typing()&&!saveWaits){const d=await full.json();state.revision=d.revision;state.settingsVersion=d.settingsVersion;state.details=d.details;adopt(d.jobs);await remember().catch(()=>{});changed=true}
     }
    }
    if(was!==offline||expired||changed)statusBar()
   }
  }catch{}
  finally{busy=false}
- if(changed&&!dialog.open&&!$('form'))dispatch()
+ if(changed&&!typing())dispatch()
 }
 setInterval(refresh,8000)
 window.addEventListener('online',refresh)
@@ -1398,7 +1411,8 @@ async function moveIn(){
 async function loadSpace(){
  if(!localStorage.ct)await moveIn()
  if(!localStorage.ct){routeReady=true;return welcome(location.hash&&location.hash!=='#/inscription'?'login':'signup')}
- const r=await fetch(API+'/data',{headers:{authorization:localStorage.ct}}).catch(()=>null)
+ if(!main.children.length)main.innerHTML='<p class="loading" role="status">Chargement de votre espace…</p>'
+ const early=await localData('get').catch(()=>null),r=await fetch(API+'/data',{headers:{authorization:localStorage.ct},...(early?{signal:AbortSignal.timeout(8000)}:{})}).catch(()=>null)
  if(r?.status===401){routeReady=true;localStorage.removeItem('ct');return welcome('login')}
  const server=r?.ok?await r.json():null
  if(server)localStorage.ctSpace=server.space
@@ -1422,13 +1436,13 @@ async function logout(){
  if(queue.length||busy||(await localData('get').catch(()=>null))?.queue.length)return alert('Attendez la synchronisation avant de quitter.')
  const waiting=(await todoFiles()).length;if(waiting&&!confirm(waiting+' photo'+(waiting>1?'s ou mémos ne sont':' ou mémo n’est')+' que sur cet appareil et sera perdu si vous vous déconnectez. Continuer ?'))return
  try{await post('/logout',{})}catch{return alert('Reconnectez-vous au serveur pour quitter.')}
- await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');sessionStorage.removeItem('ct');history.replaceState(null,'','/');location.reload()
+ await localData('delete').catch(()=>{});await clearFiles();localStorage.removeItem('ct');dropDraft();sessionStorage.removeItem('ct');history.replaceState(null,'','/');location.reload()
 }
 
 
 function docText(i,k){
  const j=jobs[i],q=j.docs[k]
- popup('Préparer une relance','<p>Message à vérifier et à envoyer vous-même.</p><textarea rows="7">'+e('Bonjour '+j.client+',\n'+(q.invoice?'Je vous contacte pour la facture '+q.id+' dont le solde restant est de '+money(Core.left(j,q))+' (échéance du '+plainDate(q.due)+').':'Avez-vous pu consulter le devis '+q.id+' pour '+j.title+' ? Je reste disponible pour vos questions.')+'\nMerci,\n'+state.name)+'</textarea>'+btn('Copier le message',"navigator.clipboard.writeText($('dialog textarea').value).then(()=>dialog.close())",'wide'))
+ popup('Préparer une relance','<p>Message à vérifier et à envoyer vous-même.</p><textarea rows="7">'+e('Bonjour '+j.client+',\n'+(q.invoice?'Je vous contacte pour la facture '+q.id+' dont le solde restant est de '+money(Core.left(j,q))+' (échéance du '+plainDate(q.due)+').':'Avez-vous pu consulter le devis '+q.id+' pour '+j.title+' ? Je reste disponible pour vos questions.')+'\nMerci,\n'+state.name)+'</textarea>'+btn('Copier le message','copyReminder('+i+','+k+')','wide'))
 }
 function signature(i,k){
  const q=jobs[i].docs[k]
@@ -1438,7 +1452,7 @@ function signature(i,k){
  c.onpointerdown=v=>{down=true;ctx.beginPath();ctx.moveTo(v.offsetX*640/c.clientWidth,v.offsetY*270/c.clientHeight)}
  c.onpointermove=v=>{if(down){ink=true;ctx.lineTo(v.offsetX*640/c.clientWidth,v.offsetY*270/c.clientHeight);ctx.stroke()}}
  c.onpointerup=c.onpointercancel=c.onpointerleave=()=>down=false
- window.signNow=()=>{if(!ink)return alert('Tracez la signature.');save(()=>{q.sign=c.toDataURL();q.status='Accepté';q.agreed=plainDate(dateKey());record(q,'Signature du client')},()=>{manageDoc(i,k)})}
+ window.signNow=()=>{if(!ink)return alert('Tracez la signature.');save(()=>{q.sign=c.toDataURL();q.by=signedBy();q.status='Accepté';q.agreed=plainDate(dateKey());record(q,'Signature du client')},()=>{manageDoc(i,k)})}
 }
 function recordNote(index=-1){
  if(reserved('photos'))return
@@ -1451,7 +1465,7 @@ function recordNote(index=-1){
  stream=await navigator.mediaDevices.getUserMedia({audio:true})
  if(!dialog.open||!dialogButton.isConnected){stream.getTracks().forEach(t=>t.stop());return}
  const rec=new MediaRecorder(stream),parts=[];let keep=false
- const stop=()=>{dialogButton.disabled=true;if(rec.state!=='inactive')rec.stop();stream.getTracks().forEach(t=>t.stop())}
+ const stop=()=>{dirtyBox=false;$('.recTime')?.remove();dialogButton.disabled=true;if(rec.state!=='inactive')rec.stop();stream.getTracks().forEach(t=>t.stop())}
  rec.ondataavailable=ev=>parts.push(ev.data)
  rec.onstop=()=>{clearTimeout(timer);if(!keep)return;const reader=new FileReader()
  reader.onload=()=>{
@@ -1460,7 +1474,7 @@ function recordNote(index=-1){
  save(()=>{if(index<0)(target.memos??=[]).push(reader.result);else target.memos[index]=reader.result},sheet)
  }
  reader.readAsDataURL(new Blob(parts,{type:rec.mimeType}))}
- rec.start();const timer=setTimeout(()=>{if(rec.state!=='inactive'){keep=true;stop()}},60000)
+ rec.start();dirtyBox=true;dialogButton.insertAdjacentHTML('beforebegin','<p class="recTime" role="timer"><i></i><span>0:00</span></p>');const began=Date.now(),clock=setInterval(()=>{const el=$('.recTime span');if(!el)return clearInterval(clock);const t=Math.min(60,Math.floor((Date.now()-began)/1000));el.textContent=Math.floor(t/60)+':'+String(t%60).padStart(2,'0')},250);const timer=setTimeout(()=>{if(rec.state!=='inactive'){keep=true;stop()}},60000)
  dialog.addEventListener('close',stop,{once:true})
  $('dialog .wide').textContent='Arrêter et sauvegarder · 60 s maximum'
  $('dialog .wide').onclick=()=>{keep=true;stop()}
@@ -1514,12 +1528,12 @@ function registry(isDoc,tab='tous'){
  render(title(isDoc?'Documents':'Chantiers',isDoc?'Devis et factures':jobs.length+' dossiers',isDoc?creationTabs():btn(icons[0]+'Créer un chantier','newJob()'))+(isDoc?docHeading(tab):'')+
  '<div class="controls"><input type="search" aria-label="Recherche" placeholder="Rechercher…" id="query"><select id="filter" aria-label="Statut"><option value="">Tous les statuts</option>'+[...new Set(data.map(r=>r.status))].map(s=>'<option>'+e(s)+'</option>').join('')+'</select><select id="sort" aria-label="Tri"><option value="">Trier par…</option>'+headers.map((h,n)=>'<option value="'+n+'">'+h+' ↑</option><option value="-'+(n+1)+'">'+h+' ↓</option>').join('')+'</select>'+(isDoc?'':btn('Répertoire clients','clients()','plain'))+'</div><section id="registry"></section>',isDoc?3:1)
  function draw(){
- const search=$('#query').value.toLocaleLowerCase().trim(),filter=$('#filter').value,key=$('#sort').value,n=Number(key),k=n<0?-n-1:n
+ const search=searchText($('#query').value).split(' ').filter(Boolean),filter=$('#filter').value,key=$('#sort').value,n=Number(key),k=n<0?-n-1:n
  const parts=r=>[r.name,r.client,r.detail,r.sub,r.status,r.sum]
- const rows=data.filter(r=>(!filter||r.status===filter)&&parts(r).join(' ').toLowerCase().includes(search))
+ const rows=data.filter(r=>(!filter||r.status===filter)&&(t=>search.every(w=>t.includes(w)))(searchText([...parts(r),money(r.sum)].join(' '))))
  const value=r=>k===3&&isDoc?r.sub.split('/').reverse().map(v=>v.padStart(2,'0')).join(''):parts(r)[k]
  if(key!=='')rows.sort((a,b)=>(n<0?-1:1)*(k===5?value(a)-value(b):String(value(a)).localeCompare(String(value(b)),'fr',{numeric:true})))
- $('#registry').innerHTML='<div class="regrow headings">'+headers.map(h=>'<span>'+h+'</span>').join('')+'</div>'+ (rows.map(r=>'<button class="regrow" onclick="'+r.open+'"><b>'+e(r.name)+'</b><span>'+e(r.client)+'</span><span>'+e(r.detail)+'</span><span>'+e(r.sub)+'</span><span>'+badge(r.status)+'</span><b>'+money(r.sum)+'</b></button>').join('')||'<article>Aucun résultat</article>')
+ $('#registry').innerHTML='<div class="regrow headings">'+headers.map(h=>'<span>'+h+'</span>').join('')+'</div>'+ (rows.map(r=>'<button class="regrow" onclick="'+r.open+'"><b>'+e(r.name)+'</b><span>'+e(r.client)+'</span><span>'+e(r.detail)+'</span><span>'+e(r.sub)+'</span><span>'+badge(r.status)+'</span><b>'+money(r.sum)+'</b></button>').join('')||(data.length?'<article>Aucun résultat</article>':'<article class="none8"><div><b>'+(isDoc?'Aucun document pour le moment':'Aucun chantier pour le moment')+'</b><small>'+(isDoc?'Vos devis et factures apparaîtront ici.':'Créez votre premier chantier avec le bouton ci-dessus.')+'</small></div></article>'))
  }
  if(isDoc)$('#sort').value='-4'
  $('#query').oninput=$('#filter').onchange=$('#sort').onchange=draw;draw()
@@ -1553,7 +1567,7 @@ function quote(direct=false,k=-1,bill=false){
  lines=old?structuredClone(old.lines).map(d=>({...d,vat:d.vat??old.rate??vat})):bill?[]:job.dims.map(d=>({...d,rate:catalog()[0].rate,vat}))
  if(!lines.length)lines.push(make())
  render(back(old?(bill?'Facture ':'Devis ')+old.id:viaDocs?'Documents':'Fiche chantier',old?'manageDoc('+idx+','+k+')':viaDocs?"createPage('"+(bill?'facture':'devis')+"')":'sheet()')+title(old?'Modifier '+old.id:bill?'Nouvelle facture':'Nouveau devis',e(job.client+' · '+job.title))+
- '<form id="quote"><div class="grid"><div><div id="hints"></div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required')+input('Échéance','due',old?.due||afterDays(30),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
+ '<form id="quote"><div class="grid"><div><div id="hints"></div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required min="'+afterDays(-3650)+'" max="'+afterDays(366)+'"')+input('Échéance','due',old?.due||afterDays(payDelay()),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
  function draw(){
  $('#lineList').innerHTML=lines.map((l,i)=>`<section class="edit lineEditor" data-index="${i}"><div class="row"><b>Ligne ${i+1}</b>${btn(icons[11],'event.preventDefault();dropLine('+i+')','plain')}</div>
  <label>Désignation<input data-key="name" placeholder="Ex. : pose de carrelage" maxlength="260" required value="${e(l.name)}"></label>
@@ -1570,7 +1584,7 @@ function quote(direct=false,k=-1,bill=false){
  const reverse=$('#quote [name=reverse]').checked;$('#amount').innerHTML=totals({...amounts(lines,reverse),reverse})
  }
  window.appendLine=()=>{lines.push(make());draw();$('#lineList').lastElementChild.querySelector('input').focus()}
- window.dropLine=i=>{lines.splice(i,1);draw()}
+ window.dropLine=i=>{const [gone]=lines.splice(i,1);draw();if(gone.name||gone.rate){const m=document.createElement('p');m.className='toast undoLine';m.setAttribute('role','status');m.innerHTML='Ligne supprimée <button type="button">Annuler</button>';document.body.append(m);const end=setTimeout(()=>m.remove(),7000);m.querySelector('button').onclick=()=>{clearTimeout(end);m.remove();if($('#lineList')){lines.splice(i,0,gone);draw();$('#quote').dispatchEvent(new Event('change'))}}}}
  $('#lineList').oninput=ev=>{
  const el=ev.target,key=el.dataset.key,l=lines[el.closest('section').dataset.index]
  if(!key)return
@@ -1588,17 +1602,21 @@ function quote(direct=false,k=-1,bill=false){
  draw()
  }
  window.setRegime=regime=>storeSettings({...state.details,regime,...(regime?{tax:'0'}:{})},()=>{vat=Number(state.details.tax??20);if(regime)lines.forEach(l=>l.vat=0);draw();drawHints()})
+ const draftKey=[state.space,job.uid,old?.uid||'',bill?1:0,old?Core.digest(JSON.stringify(old.lines)):''].join('|'),kept=readDraft(draftKey)
+ if(kept)lines=kept.lines
  draw();drawHints()
+ if(kept){fillDraft(kept);recalc();$('#quote .kept button').onclick=()=>{dropDraft();quote(direct,k,bill)}}
+ $('#quote').addEventListener('input',()=>keepDraft(draftKey));$('#quote').addEventListener('change',()=>keepDraft(draftKey));$('#quote').addEventListener('click',ev=>{if(ev.target.closest('#lineList button,.link'))setTimeout(()=>keepDraft(draftKey))})
  $('#quote').onsubmit=ev=>{
  ev.preventDefault();if(!lines.length||lines.some(l=>!l.name.trim()||!(cents(l)>0)))return alert('Indiquez une désignation, une quantité et un prix pour chaque ligne.')
  const final=bill&&ev.submitter?.value!=='draft'
- const reverse=$('#quote [name=reverse]').checked,q={...old,uid:old?.uid||crypto.randomUUID(),reverse,client:job.client,address:job.address,...amounts(lines,reverse),lines:structuredClone(lines),service:$('#service').value,date:old?.date||plainDate(dateKey()),id:old?.id||(bill?draftNumber():nextNumber(false)),status:'Brouillon'}
+ const reverse=$('#quote [name=reverse]').checked,q={...old,uid:old?.uid||crypto.randomUUID(),reverse,client:job.client,address:job.address,...amounts(lines,reverse),lines:structuredClone(lines),service:$('#service').value,date:plainDate(dateKey()),validity:bill?undefined:Math.min(365,Math.max(1,Math.round(Number(ev.target.elements.validity?.value))||60)),id:old?.id||(bill?draftNumber():nextNumber(false)),status:'Brouillon'}
  for(const name of ['operation','orderNumber','startDate','duration','fees','waste'])q[name]=ev.target.elements[name]?.value.trim()||''
  Object.assign(q,{buyerSiren:job.buyerSiren||'',billingAddress:job.billingAddress||'',customerType:job.customerType||'',clientVat:job.vatId||''})
  if(bill)Object.assign(q,{invoice:true,draft:true,kind:'directe',due:$('#quote [name=due]').value,done:$('#quote [name=done]').value})
  q.history=old?structuredClone(old.history||[{date:old.date,text:'Création'}]):[]
  record(q,old?'Modification · retour en brouillon':bill?'Création directe du brouillon':'Création du devis')
- save(()=>{if(old)job.docs[k]=q;else job.docs.push(q)},()=>{openDoc(q.uid);if(final){const hit=entries().find(x=>x.q.uid===q.uid);if(hit)issueDoc(hit.i,hit.k)}})
+ save(()=>{if(old)job.docs[k]=q;else job.docs.push(q)},()=>{dropDraft();openDoc(q.uid);if(final){const hit=entries().find(x=>x.q.uid===q.uid);if(hit)issueDoc(hit.i,hit.k)}})
  }
 }
 function manageDoc(i,k){
@@ -1623,6 +1641,7 @@ function manageDoc(i,k){
  if(editable(q))actions+=action('Modifier','quote(true,'+k+')')
  actions+=action('Dupliquer','duplicateDoc('+id+')')
  if(editable(q))actions+='<label>Statut<select id="statusSelect" onchange="changeStatus('+id+',this.value)">'+['Brouillon','Envoyé','Accepté','Refusé'].map(s=>'<option '+(s===docState(j,q)?'selected':'')+'>'+s+'</option>').join('')+'</select></label>'
+ if(reopenable(q))actions+=action('Accepté par erreur ? Remettre en « Envoyé »','changeStatus('+id+',&quot;Envoyé&quot;)')
  if(!q.sign&&!q.ref&&!billsOf(j,q).length&&q.status!=='Refusé')actions+=action('Signer le devis','signature('+id+')')
  const p=Core.progress(j,q)
  if(['Accepté','Facturé'].includes(q.status)&&p.rest>0)actions=btn(receiptIcon+'Créer une facture','invoice('+id+')','wide')+actions
@@ -1634,11 +1653,11 @@ function manageDoc(i,k){
  const payments=q.invoice?(j.cash||[]).filter(v=>v.invoice===q.id).map(v=>({date:plainDate(v.date),text:v.refund||v.cancels?v.text+' · '+money(-v.val):'Règlement · '+money(v.val)})):[]
  render(back(q.invoice?'Factures':'Devis',q.invoice?"docs('factures')":"docs('devis')")+title(docName(q)+' <span class="nowrap">'+e(q.id)+'</span>',e(j.title),badge(docState(j,q)))+'<div class="detailgrid"><section class="preview">'+paper(j,q)+'</section><div class="rail"><section class="edit"><h2>Actions</h2>'+actions+action('Voir le chantier','openJob('+i+')')+action('Logo et paramètres','settings()')+'</section><section class="edit"><h2>Historique</h2>'+[...hist,...payments].reverse().map(v=>'<p><small>'+e(v.date)+'</small>'+e(v.text)+'</p>').join('')+'</section></div></div>',3)
 }
-function changeStatus(i,k,s){const q=jobs[i].docs[k];save(()=>{q.status=s;record(q,'Statut · '+s)},()=>manageDoc(i,k))}
+function changeStatus(i,k,s){const q=jobs[i].docs[k];save(()=>{if(s==='Accepté')q.by=signedBy();else delete q.by;q.status=s;record(q,'Statut · '+s)},()=>manageDoc(i,k))}
 function duplicateDoc(i,k){
  if(reserved('docs'))return
  const j=jobs[i],q=structuredClone(j.docs[k]),origin=q.id
- delete q.ref;delete q.sign;delete q.agreed;q.uid=crypto.randomUUID()
+ delete q.ref;delete q.sign;delete q.agreed;delete q.by;q.uid=crypto.randomUUID();if(state.details.regime==='franchise')noTax(q)
  Object.assign(q,{status:'Brouillon',date:plainDate(dateKey()),id:nextNumber(false),history:[]})
  record(q,'Copie de '+origin)
  save(()=>j.docs.push(q),()=>openDoc(q.uid))
@@ -1646,19 +1665,19 @@ function duplicateDoc(i,k){
 function legalNotes(q,by){
  const t=[]
  if(by.regime==='franchise'&&!q.tax)t.push('TVA non applicable, art. 293 B du CGI.')
- if(by.terms)t.push('Conditions de règlement : '+by.terms)
+ if(by.terms&&q.kind!=='avoir')t.push('Conditions de règlement : '+by.terms)
  if(q.invoice&&q.kind!=='avoir'&&(q.customerType==='pro'||!Object.hasOwn(q,'customerType')))t.push('Pas d’escompte pour paiement anticipé. En cas de retard : pénalités au taux de trois fois l’intérêt légal et, pour les clients professionnels, indemnité forfaitaire de recouvrement de 40 €.')
  if(by.mediator&&q.customerType!=='pro')t.push('Médiateur de la consommation : '+by.mediator)
  return t.map(x=>'<small class="legalNote">'+e(x)+'</small>').join('')
 }
 function paper(j,q){
- const by=q.issuer||{...state.details,name:state.name,trade:state.trade,email:state.email,demo:state.demo}
+ const by=q.issuer||isFrozen(q)&&{...q.by,logo:state.details.logo,demo:state.demo}||{...state.details,name:state.name,trade:state.trade,email:state.email,demo:state.demo}
  return `<div class="paper"><div class="row">${merchantLogo(by,by.name,by.demo)}<small>${q.invoice&&q.draft?'BROUILLON':''}</small></div>
- <hr><h1>${docName(q)} ${e(q.id)}</h1><p>${q.draft?'Brouillon du':q.invoice&&q.kind!=='avoir'?'Émise le':'Émis le'} ${e(q.date)} · ${q.kind==='avoir'?'Facture d’origine '+e(q.source):q.invoice?'Échéance '+plainDate(q.due)+(q.source?' · Devis '+e(q.source):' · Facture directe'):'Validité 60 jours'}${q.invoice&&q.done?' · Prestation du '+plainDate(q.done):''}</p>
- <div class="pair"><div><small>ENTREPRISE</small><h2>${e(by.name)}</h2>${e(by.trade)}<small>${e(by.email)}</small>${companyInfo(by)}</div>
+ <hr><h1>${docName(q)} ${e(q.id)}</h1><p>${q.draft?'Brouillon du':q.invoice&&q.kind!=='avoir'?'Émise le':'Émis le'} ${e(q.date)} · ${q.kind==='avoir'?'Facture d’origine '+e(q.source):q.invoice?'Échéance '+plainDate(q.due)+(q.source?' · Devis '+e(q.source):' · Facture directe'):'Valable jusqu’au '+validUntil(q)}${q.invoice&&q.done?' · Prestation du '+plainDate(q.done):''}</p>
+ <div class="pair"><div><small>ENTREPRISE</small><h2>${e(by.name)}</h2>${e(by.trade)}${by.phone?'<small>'+e(by.phone)+'</small>':''}<small>${e(by.mail||by.email)}</small>${companyInfo(by)}</div>
  <div><small>CLIENT ET CHANTIER</small><h2>${e(q.client||j.client)}</h2>${e(q.address||j.address)}${q.billingAddress?'<small>Facturation · '+e(q.billingAddress)+'</small>':''}${q.buyerSiren?'<small>SIREN · '+e(q.buyerSiren)+'</small>':''}${q.clientVat?'<small>TVA '+e(q.clientVat)+'</small>':''}</div></div>
  <h2>${e(q.title||j.title)} · ${e(q.service)}</h2>${documentInfo(q)}
- <table><thead><tr><th>Désignation</th><th>Qté</th><th>PU HT</th><th>TVA</th><th>Total HT</th></tr></thead><tbody>${q.lines.map(d=>`<tr><td>${e(d.name)}${d.qty==null?'<small>'+num(d.l)+' × '+num(d.w)+' m</small>':''}</td><td>${num(quantity(d))} ${e(d.unit||'m²')}</td><td>${money(Math.round(d.rate*100))}</td><td>${q.reverse?'—':num(Number(d.vat??q.rate??0))+' %'}</td><td>${money(cents(d))}</td></tr>`).join('')}</tbody></table>
+ <table><thead><tr><th>Désignation</th><th>Qté</th><th>PU HT</th><th>TVA</th><th>Total HT</th></tr></thead><tbody>${q.lines.map(d=>`<tr><td>${e(d.name)}${d.qty==null?'<small>'+num(d.l)+' × '+num(d.w)+' m</small>':''}</td><td>${num(quantity(d))} ${e(unitName(d.unit||'m²',quantity(d)))}</td><td>${money(Math.round(d.rate*100))}</td><td>${q.reverse?'—':num(Number(d.vat??q.rate??0))+' %'}</td><td>${money(cents(d))}</td></tr>`).join('')}</tbody></table>
  <footer>${totals(q)}</footer>${q.reverse?'<p>Autoliquidation de la TVA : taxe due par le preneur.</p>':''}
  ${!q.invoice&&/^data:image\/png;base64,[a-zA-Z0-9+\/=]+$/.test(q.sign)?'<div>Bon pour accord · '+e(q.agreed)+'<br><img width="160" src="'+q.sign+'"></div>':!q.invoice&&!['Accepté','Facturé','Refusé'].includes(q.status)?'<div class="agreement8"><div><b>Bon pour accord</b><small>Date et signature du client</small></div><div></div></div>':''}
  <hr>${legalNotes(q,by)}</div>`
@@ -1668,7 +1687,9 @@ let routing=false,routeReady=false
 function linkTo(path,replace=false){
  if(routing)return
  const target='#/'+path
- if(location.hash!==target)history[replace||!location.hash?'replaceState':'pushState'](null,'',target)
+ if(location.hash!==target)history[replace||!location.hash?'replaceState':'pushState']({page:1},'',target)
+ shownHash=target
+ if(!/\/cotes/.test(target))dirtyPage=false
 }
 function dispatch(){
  if(!routeReady)return
@@ -1714,7 +1735,7 @@ function dispatch(){
  }finally{routing=false}
  if(!valid){linkTo('accueil',true);home()}
 }
-window.addEventListener('popstate',dispatch)
+window.addEventListener('popstate',goBack)
 async function setupSW(){
  try{
  if(!navigator.serviceWorker)throw Error('API indisponible dans ce navigateur')
@@ -1766,3 +1787,201 @@ function accountSections(){
 }
 
 function legal(){popup('Mentions légales','<div class="privacyText"><p><b>Éditeur</b><br>Carnetéo est éditée par MR Digital Solutions, entrepreneur individuel (EI), SIREN 834 059 453.<br>Contact : <a href="mailto:contact@mrdigitalsolutions.fr">contact@mrdigitalsolutions.fr</a></p><p><b>Directeur de la publication</b><br>Le responsable de MR Digital Solutions.</p><p><b>Hébergement</b><br>Pages de l’application : GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, États-Unis.<br>Serveur et données : Cloudflare, Inc., 101 Townsend Street, San Francisco, CA 94107, États-Unis. Les données des comptes sont stockées dans l’Union européenne.</p><p><b>Propriété</b><br>L’application, son nom, son logo et ses textes appartiennent à MR Digital Solutions. Les polices et icônes sont utilisées sous leurs licences libres. Les devis, factures, photos et notes restent la propriété de chaque utilisateur.</p><p><b>Données personnelles</b><br>Voir la page Confidentialité.</p></div>'+btn('Confidentialité','privacy()','link')+btn('Conditions générales de vente','useTerms()','link'))}
+
+// Avant / après : deux photos, la bande de l'entreprise (logo, nom, couleur) et l'image prête à publier.
+const STUDIO_COLORS=[['#0d2949','Bleu nuit'],['#007569','Vert'],['#2f5d34','Vert forêt'],['#a5311f','Brique'],['#d9660b','Orange'],['#f2b705','Jaune'],['#1c1c1c','Noir'],['#ffffff','Blanc']]
+const isColor=c=>/^#[0-9a-f]{6}$/i.test(c||'')
+const inkOn=hex=>{const [r,g,b]=[1,3,5].map(k=>parseInt(hex.slice(k,k+2),16)/255).map(v=>v<=.03928?v/12.92:((v+.055)/1.055)**2.4),l=.2126*r+.7152*g+.0722*b;return 1.05/(l+.05)>=3?'#ffffff':'#0c2442'}
+// Les couleurs les plus présentes du logo, sans le blanc, le transparent ni les nuances presque pareilles.
+function logoColors(im){
+ const c=document.createElement('canvas');c.width=c.height=64;const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(im,0,0,64,64)
+ const d=x.getImageData(0,0,64,64).data,m=new Map()
+ for(let i=0;i<d.length;i+=4){const p=[d[i],d[i+1],d[i+2]];if(d[i+3]<200||Math.min(...p)>225)continue;const k=p.map(v=>v>>5).join(),o=m.get(k)||[0,0,0,0];p.forEach((v,n)=>o[n]+=v);o[3]++;m.set(k,o)}
+ const out=[]
+ for(const [r,g,b,n] of [...m.values()].sort((a,b)=>b[3]-a[3])){const p=[r/n,g/n,b/n].map(Math.round);if(n<40||out.some(q=>Math.hypot(...q.map((v,k)=>v-p[k]))<70))continue;out.push(p);if(out.length===3)break}
+ return out.map(p=>'#'+p.map(v=>v.toString(16).padStart(2,'0')).join(''))
+}
+let studioSave=null
+// Garde les choix de l'entreprise pour la prochaine fois, sans jamais bloquer le montage.
+async function keepStudio(pick){
+ if(JSON.stringify(pick)===JSON.stringify(state.details.studio||null))return
+ const details={...state.details,studio:pick},r=await post('/settings',{details,version:state.settingsVersion||0}).catch(()=>null)
+ if(r?.ok){state.settingsVersion=(await r.json()).version;state.details=details;remember().catch(()=>{})}
+}
+async function studio(){
+ if(job.photos.length<2)return popup('Avant / après','<p>'+(job.photos.length?'Il manque une photo : ajoutez-en une deuxième pour préparer le montage.':'Ajoutez deux photos au chantier pour préparer votre publication.')+'</p>'+btn('Ajouter une photo','photo()','wide'))
+ linkTo('chantiers/'+(idx+1)+'/studio')
+ const photos=job.photos,name=job.title,d=state.details,logo=isLogo(d.logo)?await photoSource(d.logo).catch(()=>null):null,own=logo?logoColors(logo):[]
+ const pick={color:isColor(d.studio?.color)?d.studio.color:own[0]||STUDIO_COLORS[0][0],band:d.studio?.band||'both',layout:d.studio?.layout||'side',format:d.studio?.format||'square'}
+ if(!logo)pick.band='name'
+ // La plus récente est en tête : la première photo prise sert d'« avant ».
+ const chosen=[photos.length-1,0],shift=[50,50],cache=new Map()
+ const choice=(key,list)=>'<div class="studioChoice" data-key="'+key+'">'+list.map(([v,t])=>'<button type="button" data-v="'+v+'" aria-pressed="'+(pick[key]===v)+'">'+t+'</button>').join('')+'</div>'
+ const strip=k=>'<fieldset class="studioPhotos" data-side="'+k+'"><legend>Photo '+(k?'après':'avant')+'</legend><div>'+photos.map((_,n)=>'<button type="button" data-n="'+n+'" aria-label="Photo '+(n+1)+'" aria-pressed="'+(chosen[k]===n)+'"></button>').join('')+'</div><label class="studioShift">Cadrage<input type="range" min="0" max="100" value="50"></label></fieldset>'
+ const swatch=([c,t])=>'<button type="button" class="swatch" data-c="'+c+'" style="background:'+c+'" title="'+t+'" aria-label="'+t+'"></button>'
+ render(back('Fiche chantier','sheet()')+title('Avant / après',e(job.title+' · '+job.client))+`<div class="studio"><div class="studioView"><canvas role="img" aria-label="Aperçu du montage avant et après"></canvas></div><div class="studioSide">
+ ${strip(0)}${strip(1)}
+ <section class="edit"><h2>Mon entreprise</h2>${logo?choice('band',[['both','Logo et nom'],['logo','Logo seul'],['name','Nom seul']]):'<p class="studioNote">Votre nom apparaît en bas de l’image. Ajoutez votre logo une fois : il servira aussi sur vos devis et factures.</p>'+btn('Ajouter mon logo','settings()','link')}
+ <h2>Couleur</h2>${own.length?'<small>Couleurs de votre logo</small><div class="swatches">'+own.map((c,k)=>swatch([c,'Couleur '+(k+1)+' du logo'])).join('')+'</div>':''}<div class="swatches">${STUDIO_COLORS.map(swatch).join('')}<label class="swatch any" title="Autre couleur"><input type="color" aria-label="Autre couleur" value="${pick.color}"></label></div></section>
+ <section class="edit"><h2>Présentation</h2>${choice('layout',[['side','Côte à côte'],['stack','L’une sous l’autre']])}${choice('format',[['square','Carré'],['tall','Vertical']])}</section>
+ <div class="studioDo">${btn('Partager l’image','studioShare()','wide studioSend')}${btn('Télécharger l’image','studioDownload()','wide')}</div>
+ <label>Texte de publication<textarea rows="4">${e('Avant / après · '+job.title+'\nUne réalisation '+state.name+'. Contactez-nous pour votre projet.')}</textarea></label>${btn('Copier le texte','studioCopy(this)','link')}
+ <small>Vérifiez l’accord de votre client et ce qui se voit sur les photos avant de publier.</small></div></div>`)
+ const box=main.querySelector('.studio'),c=box.querySelector('canvas'),ctx=c.getContext('2d')
+ const file='Avant-apres-'+(name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9]+/g,'-').replace(/^-|-$/g,'')||'chantier')
+ const load=n=>{if(!cache.has(n))cache.set(n,(async()=>photoSource(isRef(photos[n])?await fileUrl(photos[n]):photos[n]))());return cache.get(n)}
+ let turn=0
+ async function draw(){
+  const mine=++turn,ims=await Promise.all(chosen.map(load)).catch(()=>null)
+  if(mine!==turn||!box.isConnected)return
+  if(!ims){for(const n of chosen)cache.delete(n);return popup('Photo indisponible','<p>Cette photo n’est pas sur cet appareil. Reconnectez-vous à Internet, puis réessayez.</p>')}
+  await document.fonts?.ready
+  const W=1080,H=pick.format==='tall'?1350:1080,band=160,gap=8,ink=inkOn(pick.color),side=pick.layout==='side'
+  if(c.width!==W||c.height!==H){c.width=W;c.height=H}
+  ctx.fillStyle=pick.color;ctx.fillRect(0,0,W,H)
+  const w=side?(W-gap)/2:W,h=side?H-band:(H-band-gap)/2
+  ims.forEach((im,k)=>{
+   const x=side?k*(w+gap):0,y=side?0:k*(h+gap),s=Math.max(w/im.width,h/im.height),fx=im.width-w/s,fy=im.height-h/s,t=shift[k]/100
+   ctx.drawImage(im,fx*t,fy*t,w/s,h/s,x,y,w,h)
+   box.querySelector('[data-side="'+k+'"] .studioShift').hidden=Math.max(fx/im.width,fy/im.height)<.03
+   ctx.font='800 34px f0,Arial,sans-serif';ctx.textBaseline='middle';ctx.textAlign='left'
+   const label=k?'APRÈS':'AVANT',tw=ctx.measureText(label).width
+   ctx.fillStyle=pick.color;ctx.beginPath();ctx.roundRect(x+24,y+24,tw+44,64,14);ctx.fill();ctx.fillStyle=ink;ctx.fillText(label,x+46,y+58)
+  })
+  // Bande : le logo garde ses proportions, sur fond blanc pour rester lisible quelle que soit la couleur.
+  const mid=H-band/2,withLogo=logo&&pick.band!=='name',withName=pick.band!=='logo'
+  let left=36
+  if(withLogo){
+   const maxW=withName?330:720,s=Math.min(maxW/logo.width,96/logo.height),lw=logo.width*s,lh=logo.height*s,pw=lw+28,px=withName?36:(W-pw)/2
+   ctx.fillStyle='#ffffff';ctx.beginPath();ctx.roundRect(px,mid-62,pw,124,16);ctx.fill();ctx.drawImage(logo,px+14,mid-lh/2,lw,lh);left=px+pw+30
+  }
+  if(withName){
+   let size=56;do ctx.font='800 '+size+'px f0,Arial,sans-serif';while(ctx.measureText(state.name).width>W-left-36&&(size-=2)>26)
+   ctx.fillStyle=ink;ctx.fillText(state.name,left,mid+3,W-left-36)
+  }
+  c.dataset.ready=mine
+ }
+ const mark=()=>{for(const b of box.querySelectorAll('.swatch[data-c]'))b.setAttribute('aria-pressed',b.dataset.c===pick.color);const any=box.querySelector('.any');any.classList.toggle('on',![...box.querySelectorAll('.swatch[data-c]')].some(b=>b.dataset.c===pick.color));any.style.background=any.classList.contains('on')?pick.color:''}
+ const changed=()=>{clearTimeout(studioSave);studioSave=setTimeout(()=>keepStudio({...pick,band:logo?pick.band:d.studio?.band||'both'}),900);draw()}
+ for(const f of box.querySelectorAll('.studioPhotos')){
+  const k=Number(f.dataset.side),range=f.querySelector('input')
+  for(const b of f.querySelectorAll('button')){
+   load(Number(b.dataset.n)).then(im=>{const i=im.cloneNode();i.alt='';b.append(i)}).catch(()=>{})
+   b.onclick=()=>{chosen[k]=Number(b.dataset.n);shift[k]=50;range.value=50;for(const o of f.querySelectorAll('button'))o.setAttribute('aria-pressed',o===b);draw()}
+  }
+  range.oninput=()=>{shift[k]=Number(range.value);draw()}
+ }
+ for(const g of box.querySelectorAll('.studioChoice'))for(const b of g.children)b.onclick=()=>{pick[g.dataset.key]=b.dataset.v;for(const o of g.children)o.setAttribute('aria-pressed',o===b);changed()}
+ for(const b of box.querySelectorAll('.swatch[data-c]'))b.onclick=()=>{pick.color=b.dataset.c;box.querySelector('.any input').value=pick.color;mark();changed()}
+ box.querySelector('.any input').oninput=v=>{pick.color=v.target.value;mark();changed()}
+ const blob=()=>new Promise(ok=>c.toBlob(ok,'image/jpeg',.92))
+ window.studioDownload=()=>imageDownload(c,file)
+ window.studioShare=async()=>{const f=new File([await blob()],file+'.jpg',{type:'image/jpeg'});try{await navigator.share({files:[f],text:box.querySelector('textarea').value})}catch(err){if(err.name!=='AbortError')imageDownload(c,file)}}
+ window.studioCopy=async b=>{const old=b.innerHTML;try{await navigator.clipboard.writeText(box.querySelector('textarea').value);b.textContent='Texte copié'}catch{box.querySelector('textarea').select();b.textContent='Texte sélectionné : copiez-le'}setTimeout(()=>b.innerHTML=old,2000)}
+ const test=new File(['x'],'x.jpg',{type:'image/jpeg'})
+ if(!(matchMedia('(pointer:coarse)').matches&&navigator.canShare?.({files:[test]})))box.querySelector('.studioSend').remove()
+ else box.querySelector('.studioDo .wide:last-child').classList.add('second')
+ mark();await draw()
+}
+
+const searchText=v=>plainText(v).replace(/(\d)[\s\u00a0\u202f](?=\d{3}(?:\D|$))/g,'$1').replace(/[\s\u00a0\u202f]+/g,' ').trim()
+
+// ---- Finitions du 25/12/2026 ----
+// Identité et conditions du jour où le client accepte : la suite des Paramètres ne change plus le devis signé.
+const signedBy=()=>Object.fromEntries(['name','trade','mail','phone','address','siret','insurance','iban','legal','register','vatNumber','regime','mediator','terms'].map(k=>[k,k==='name'?state.name:k==='trade'?state.trade:state.details[k]]).filter(x=>x[1]).concat([['email',state.email]]))
+const isFrozen=q=>!q.invoice&&q.by&&(q.sign||['Accepté','Facturé'].includes(q.status))
+const unitName=(u,n)=>n>1&&['unité','forfait'].includes(u)?u+'s':u
+const frenchDay=d=>String(d).split('/').reverse().join('-')
+const validUntil=q=>plainDate(afterDays(Number(q.validity)||60,frenchDay(q.date)))
+const payDelay=()=>{const n=Number(state.details.payDays??30);return Number.isInteger(n)&&n>=0&&n<=60?n:30}
+const fileTitle=q=>plainFile(state.name)+'-'+plainFile(q.id)
+const plainFile=s=>String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9]+/g,'-').replace(/^-+|-+$/g,'')||'Document'
+function toast(text){const m=document.createElement('p');m.className='toast';m.setAttribute('role','status');m.textContent=text;(dialog.open?dialog:document.body).append(m);setTimeout(()=>m.remove(),2600)}
+// Contrôles de saisie : ils préviennent, ils n'empêchent pas (un numéro peut être en cours d'attribution).
+const luhn=s=>[...s].reverse().reduce((a,c,i)=>{let n=Number(c)*(i%2?2:1);return a+(n>9?n-9:n)},0)%10===0
+const siretOk=s=>/^\d{14}$/.test(s)&&!/^0+$/.test(s)&&(luhn(s)||s.startsWith('356000000')&&[...s].reduce((a,c)=>a+Number(c),0)%5===0)
+const ibanOk=v=>{const s=String(v).replace(/\s/g,'').toUpperCase();if(!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(s)||s.startsWith('FR')&&s.length!==27)return false;let r=0;for(const c of s.slice(4)+s.slice(0,4))for(const d of String(parseInt(c,36)))r=(r*10+Number(d))%97;return r===1}
+const vatOk=v=>/^[A-Z]{2}[A-Z0-9+*]{2,12}$/.test(String(v).replace(/[\s.]/g,'').toUpperCase())
+function oddFields(d){
+ return [d.siret&&!siretOk(String(d.siret).replace(/\s/g,''))&&'le SIRET',d.vatNumber&&!vatOk(d.vatNumber)&&'le n° de TVA',d.iban&&!ibanOk(d.iban)&&'l’IBAN'].filter(Boolean)
+}
+const confirmOdd=d=>{const odd=oddFields(d);return !odd.length||confirm('À vérifier : '+odd.join(', ')+' ne semble'+(odd.length>1?'nt':'')+' pas correct'+(odd.length>1?'s':'')+'. Ces informations sont imprimées sur vos factures. Enregistrer quand même ?')}
+// Un document avec TVA alors que l'entreprise est passée en franchise.
+function taxedInFranchise(i,k){
+ const j=jobs[i],q=j.docs[k],from=j.docs.findIndex(d=>!d.invoice&&d.uid===q.quote),base=from<0?q:j.docs[from]
+ popup('Ce document compte de la TVA','<p>Vous êtes en franchise de TVA, mais '+(from<0?'cette facture':'le devis '+e(base.id))+' compte '+money(base.tax)+' de TVA. '+(from<0?'Le brouillon peut passer à 0 % : le total devient '+money(base.ht)+'.':'Préparez un nouveau devis à 0 %, de '+money(base.ht)+' au lieu de '+money(base.total)+', et faites-le accepter par votre client.')+'</p>'+(from<0?btn('Passer le brouillon à 0 %','untaxed('+i+','+k+')','wide'):btn('Créer le devis sans TVA','duplicateDoc('+i+','+from+')','wide'))+btn('Voir mes paramètres','settings()','link'))
+}
+const noTax=q=>{q.lines=q.lines.map(l=>({...l,vat:0}));delete q.rate;Object.assign(q,amounts(q.lines,q.reverse))}
+function untaxed(i,k){const uid=jobs[i].docs[k].uid;save(()=>noTax(jobs[i].docs[k]),()=>openDoc(uid))}
+const reopenable=q=>q.status==='Accepté'&&!q.sign&&!q.ref&&!jobs.some(j=>billsOf(j,q).length)
+// Un devis ou une facture en cours de saisie est gardé sur cet appareil jusqu'à l'enregistrement.
+function readDraft(key){try{const d=JSON.parse(localStorage.ctDraft||'null');return d?.key===key&&Date.now()-d.at<30*864e5?d:null}catch{return null}}
+const dropDraft=()=>localStorage.removeItem('ctDraft')
+function keepDraft(key){
+ const f=$('#quote');if(!f)return
+ const values={};for(const el of f.elements)if(!el.closest('#lineList')&&(el.name||el.id==='service')&&el.type!=='submit')values[el.name||el.id]=el.type==='checkbox'?el.checked:el.value
+ try{localStorage.ctDraft=JSON.stringify({key,at:Date.now(),space:state.space,lines,values})}catch{}
+}
+function fillDraft(d){
+ const f=$('#quote');for(const [k,v] of Object.entries(d.values)){const el=k==='service'?$('#service'):f.elements[k];if(el&&!(el instanceof RadioNodeList))el.type==='checkbox'?el.checked=v:el.value=v}
+ f.insertAdjacentHTML('afterbegin','<p class="kept" role="status">Votre saisie non enregistrée a été retrouvée. <button type="button" class="link">Recommencer</button></p>')
+}
+let settingsDraft=null
+// Toutes les factures émises d'une année, pour le comptable.
+function exportBills(){
+ const y=$('#period').value.slice(0,4),safe=x=>'"'+String(x??'').replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"',n=v=>(v/100).toFixed(2).replace('.',',')
+ const rows=entries().filter(x=>Core.issued(x.q)&&x.q.date.endsWith(y)).sort((a,b)=>frenchDay(a.q.date).localeCompare(frenchDay(b.q.date))||a.q.id.localeCompare(b.q.id))
+ if(!rows.length)return alert('Aucune facture émise en '+y+'.')
+ const rates=[...new Set(rows.flatMap(x=>Core.taxesOf(x.q).map(t=>t.rate)))].sort((a,b)=>a-b)
+ const csv=[['Numéro','Type','Date','Échéance','Client','SIREN','Chantier','Total HT',...rates.flatMap(r=>['Base HT '+num(r)+' %','TVA '+num(r)+' %']),'Total TVA','Total TTC','Reste dû'].join(';'),...rows.map(({q,j})=>[safe(q.id),safe(docName(q)),q.date,q.kind==='avoir'?'':plainDate(q.due),safe(q.client),safe(q.buyerSiren||''),safe(q.title||j.title),n(q.ht),...rates.flatMap(r=>{const t=Core.taxesOf(q).find(t=>t.rate===r);return [n(t?.base||0),n(t?.value||0)]}),n(q.tax),n(q.total),n(Core.left(j,q))].join(';'))].join('\r\n')
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));a.download='Factures-'+y+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+}
+function offerSent(i,k){
+ const q=jobs[i].docs[k],f=$('#sendDoc');if(!f||q.invoice||q.status!=='Brouillon'||f.querySelector('.sent8'))return
+ f.insertAdjacentHTML('beforeend','<button type="button" class="wide sent8">C’est envoyé : marquer le devis « Envoyé »</button>');f.querySelector('.sent8').onclick=()=>changeStatus(i,k,'Envoyé')
+}
+async function copyReminder(i,k){
+ const q=jobs[i].docs[k],box=$('dialog textarea')
+ try{await navigator.clipboard.writeText(box.value)}catch{box.select();return toast('Texte sélectionné : copiez-le')}
+ if(q.invoice){dialog.close();return toast('Message copié')}
+ save(()=>record(jobs[i].docs[k],'Relance préparée'),()=>{manageDoc(i,k);toast('Message copié')})
+}
+// Quitter une saisie : on demande avant de perdre une note, des cotes ou un dessin.
+let dirtyBox=false,dirtyPage=false,shownHash=location.hash
+const leaveAsk=()=>confirm('Quitter sans enregistrer ?')
+function closeBox(){if(dirtyBox&&!leaveAsk())return;dirtyBox=false;dialog.close()}
+document.addEventListener('input',ev=>{if(ev.target.closest('#formBox,#editNote,#cash'))dirtyBox=true;if(ev.target.closest('#measures'))dirtyPage=true},true)
+document.addEventListener('pointerdown',ev=>{if(ev.target.matches('.drawing canvas'))dirtyPage=true},true)
+document.addEventListener('click',ev=>{
+ if(!dirtyPage||!ev.target.closest('nav button,header button,header a,button.back'))return
+ if(leaveAsk())dirtyPage=false;else{ev.preventDefault();ev.stopImmediatePropagation()}
+},true)
+dialog.addEventListener('cancel',ev=>{if(!dirtyBox)return;ev.preventDefault();closeBox()})
+dialog.addEventListener('close',()=>{if(!dialog.open)dirtyBox=false})
+// Le bouton retour du téléphone ferme d'abord la fenêtre ouverte, sans changer de page.
+history.replaceState({page:1},'',location.href)
+function goBack(){
+ if(!history.state){dirtyPage=false;history.replaceState({page:1},'',location.href);dispatch();shownHash=location.hash;return} // lien ou adresse saisie : ce n'est pas un retour
+ const stay=()=>history.pushState({page:1},'',shownHash||'#/accueil')
+ if(dialog.open&&state){stay();closeBox();return}
+ if(dirtyPage){if(!leaveAsk())return stay();dirtyPage=false}
+ dispatch();shownHash=location.hash
+}
+const typing=()=>dialog.open||main.querySelector('form')||main.querySelector('canvas')
+const pause=ms=>new Promise(ok=>setTimeout(ok,ms))
+let saveWaits=false
+// Une vérification automatique peut être en cours : on attend sa fin au lieu d'ignorer le geste.
+async function whenFree(){
+ if(saveWaits)return false
+ saveWaits=true
+ try{for(let n=0;busy&&n<150;n++){if(n===8)toast('Un instant, enregistrement en cours…');await pause(100)}}finally{saveWaits=false}
+ if(busy)toast('Un enregistrement est encore en cours. Réessayez dans un instant.')
+ return !busy
+}
+function dropHour(k){if(!confirm('Supprimer cette ligne de temps ?'))return;save(()=>job.hours.splice(k,1),()=>{sheet();hours()})}
+function dropItem(k){if(!confirm('Retirer cet article de la liste ?'))return;save(()=>job.items.splice(k,1),materials)}
+// Même client : ses coordonnées restent les mêmes dans tous ses chantiers.
+const knownClient=name=>{const k=plainText(name).replace(/\s+/g,' ').trim();return jobs.find(j=>plainText(j.client).replace(/\s+/g,' ').trim()===k)}
+const clientList=()=>'<datalist id="clientNames">'+[...new Set(jobs.map(j=>j.client))].map(c=>'<option value="'+e(c)+'"></option>').join('')+'</datalist>'
+const phoneRule='pattern="[0-9+\\(\\) .\\/\\-]{6,25}" title="Des chiffres, avec ou sans espaces"'
+const undoable=new Set()
