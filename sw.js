@@ -1,4 +1,4 @@
-const cacheName='carneteo-29'
+const cacheName='carneteo-30'
 const shell=['/','/style.css','/app.js','/core.js','/manifest.webmanifest','/icon.svg','/192.png','/512.png','/maskable.png','/apple-touch-icon.png']
 self.addEventListener('install',e=>e.waitUntil((async()=>{
  const c=await caches.open(cacheName)

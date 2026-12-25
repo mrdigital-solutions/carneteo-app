@@ -27,6 +27,7 @@ function styleActions(root){
  })
 }
 function render(content,tab=1){
+ $('.news8')?.remove()
  main.innerHTML=content;styleActions(main);window.scrollTo(0,0)
  const activeSide=[...document.querySelectorAll('nav button[data-path]')].find(el=>location.hash==='#/'+el.dataset.path)
  document.querySelectorAll('nav button[data-path]').forEach(el=>el.classList.toggle('active',el===activeSide))
@@ -99,7 +100,7 @@ const quick=home=>`<div class="quick">${actions.map((a,i)=>`<div role="button" t
 const short=j=>e(j.client.length>26?j.client.slice(0,25).trim()+'…':j.client)
 const row=(text,sub,act)=>`<article tabindex="0" role="button" onclick="${act}"><div><b>${text}</b><small>${sub}</small></div>${icons[2]}</article>`
 function home(){linkTo('accueil');
-overview()}
+overview();showNews()}
 function popup(t,s){dialog.innerHTML='<div class="row"><h1>'+t+'</h1>'+btn(icons[8],'closeBox()','plain')+'</div>'+s;dirtyBox=false;styleActions(dialog);dialog.showModal()}
 
 function menu(){popup('Ajouter',quick(true)+btn('Nouveau chantier','newJob()','wide')+btn('Rendez-vous','visitForm(-1)','link')+btn('Clients','dialog.close();clients()','link')+btn('Outils terrain','chooseJob(\'sheet\')','link'))}
@@ -425,7 +426,7 @@ function xmlChecks(q){
  if(!p.address||!p.name||!/^\d{14}$/.test(p.siret||'')||!q.client||!q.address)errors.push('Identité ou adresse manquante sur la facture.')
  if(!q.operation)errors.push('Nature de l’opération absente.')
  if(!p.vatNumber||!q.taxes?.length||q.taxes.some(t=>t.rate<=0))errors.push('Cet export nécessite un n° de TVA fournisseur et des taux positifs.')
- if(!q.lines?.length||q.lines.some(l=>quantity(l)<=0||l.rate<=0)||sum(q.lines.map(cents))!==q.ht)errors.push('Lignes incompatibles avec cet export.')
+ if(!q.lines?.length||q.lines.some(l=>quantity(l)<=0||l.rate<=0)||sum(q.lines.map(cents))-(Core.discountOf(q)?.amount||0)!==q.ht)errors.push('Lignes incompatibles avec cet export.')
  return errors
 }
 function ublInvoice(q){
@@ -438,6 +439,7 @@ function ublInvoice(q){
  const category=r=>'<cbc:ID>S</cbc:ID><cbc:Percent>'+Number(r)+'</cbc:Percent>'+tax
  const address=s=>'<cbc:StreetName>'+xml(s)+'</cbc:StreetName><cac:Country><cbc:IdentificationCode>FR</cbc:IdentificationCode></cac:Country>'
  const party=(k,name,addr,siren,vat)=>'<cac:Accounting'+k+'Party><cac:Party><cac:PostalAddress>'+address(addr)+'</cac:PostalAddress>'+(vat?'<cac:PartyTaxScheme><cbc:CompanyID>'+xml(vat.replace(/\s/g,''))+'</cbc:CompanyID>'+tax+'</cac:PartyTaxScheme>':'')+'<cac:PartyLegalEntity><cbc:RegistrationName>'+xml(name)+'</cbc:RegistrationName><cbc:CompanyID schemeID="0002">'+siren+'</cbc:CompanyID></cac:PartyLegalEntity></cac:Party></cac:Accounting'+k+'Party>'
+ const off=Core.discountOf(q),gross=r=>sum(q.lines.filter(l=>Number(l.vat)===r).map(cents))
  const p=q.issuer,units={'m²':'MTK','ml':'MTR','m³':'MTQ','h':'HUR','unité':'C62','forfait':'C62'}
  return '<?xml version="1.0" encoding="UTF-8"?>\n<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">'+
  '<cbc:UBLVersionID>2.1</cbc:UBLVersionID><cbc:ID>'+xml(q.id)+'</cbc:ID><cbc:IssueDate>'+iso(q.date)+'</cbc:IssueDate><cbc:DueDate>'+xml(q.due)+'</cbc:DueDate><cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode><cbc:Note>'+xml(q.operation)+'</cbc:Note><cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>'+
@@ -445,8 +447,9 @@ function ublInvoice(q){
  party('Supplier',p.name,p.address,p.siret.slice(0,9),p.vatNumber)+party('Customer',q.client,q.billingAddress||q.address,q.buyerSiren,q.clientVat)+
  '<cac:Delivery>'+(q.done?'<cbc:ActualDeliveryDate>'+xml(q.done)+'</cbc:ActualDeliveryDate>':'')+'<cac:DeliveryLocation><cac:Address>'+address(q.address)+'</cac:Address></cac:DeliveryLocation></cac:Delivery>'+
  (p.terms?'<cac:PaymentTerms><cbc:Note>'+xml(p.terms)+'</cbc:Note></cac:PaymentTerms>':'')+
+ (off?q.taxes.filter(t=>gross(t.rate)>t.base).map(t=>'<cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode><cbc:AllowanceChargeReason>Remise</cbc:AllowanceChargeReason>'+amt('Amount',gross(t.rate)-t.base)+'<cac:TaxCategory>'+category(t.rate)+'</cac:TaxCategory></cac:AllowanceCharge>').join(''):'')+
  '<cac:TaxTotal>'+amt('TaxAmount',q.tax)+q.taxes.map(t=>'<cac:TaxSubtotal>'+amt('TaxableAmount',t.base)+amt('TaxAmount',t.value)+'<cac:TaxCategory>'+category(t.rate)+'</cac:TaxCategory></cac:TaxSubtotal>').join('')+'</cac:TaxTotal>'+
- '<cac:LegalMonetaryTotal>'+amt('LineExtensionAmount',q.ht)+amt('TaxExclusiveAmount',q.ht)+amt('TaxInclusiveAmount',q.total)+amt('PayableAmount',q.total)+'</cac:LegalMonetaryTotal>'+
+ '<cac:LegalMonetaryTotal>'+amt('LineExtensionAmount',q.ht+(off?.amount||0))+amt('TaxExclusiveAmount',q.ht)+amt('TaxInclusiveAmount',q.total)+(off?amt('AllowanceTotalAmount',off.amount):'')+amt('PayableAmount',q.total)+'</cac:LegalMonetaryTotal>'+
  q.lines.map((l,i)=>'<cac:InvoiceLine><cbc:ID>'+(i+1)+'</cbc:ID><cbc:InvoicedQuantity unitCode="'+(units[l.unit||'m²']||'C62')+'">'+Number(quantity(l)).toFixed(4)+'</cbc:InvoicedQuantity>'+amt('LineExtensionAmount',cents(l))+'<cac:Item><cbc:Name>'+xml(l.name)+'</cbc:Name><cac:ClassifiedTaxCategory>'+category(l.vat)+'</cac:ClassifiedTaxCategory></cac:Item><cac:Price>'+amt('PriceAmount',Math.round(l.rate*100))+'</cac:Price></cac:InvoiceLine>').join('')+'</Invoice>'
 }
 function exportPanel(i,k){
@@ -1552,7 +1555,8 @@ const vatOptions=x=>[0,5.5,10,20].map(v=>'<option value="'+v+'" '+(v===Number(x)
 const amounts=Core.amounts
 function totals(q){
  const line=(a,b)=>'<p class="row"><span>'+a+'</span><b>'+b+'</b></p>'
- return '<div class="row"><b>Total HT</b><b>'+money(q.ht)+'</b></div>'+(q.reverse?line('TVA · autoliquidation',money(0)):Core.taxesOf(q).map(t=>line('TVA '+num(t.rate)+' % sur '+money(t.base),money(t.value))).join(''))+'<div class="row total"><b>Total TTC</b><strong>'+money(q.total)+'</strong></div>'+
+ const off=Core.discountOf(q)
+ return (off?line('Total HT avant remise',money(q.ht+off.amount))+line(discountLabel(off,q),money(-off.amount)):'')+'<div class="row"><b>Total HT</b><b>'+money(q.ht)+'</b></div>'+(q.reverse?line('TVA · autoliquidation',money(0)):Core.taxesOf(q).map(t=>line('TVA '+num(t.rate)+' % sur '+money(t.base),money(t.value))).join(''))+'<div class="row total"><b>Total TTC</b><strong>'+money(q.total)+'</strong></div>'+
  (q.retention?line('Retenue de garantie '+num(q.retention.rate)+' %',money(-q.retention.amount))+line('Net à payer',money(q.total-q.retention.amount)):'')
 }
 function quote(direct=false,k=-1,bill=false){
@@ -1567,7 +1571,7 @@ function quote(direct=false,k=-1,bill=false){
  lines=old?structuredClone(old.lines).map(d=>({...d,vat:d.vat??old.rate??vat})):bill?[]:job.dims.map(d=>({...d,rate:catalog()[0].rate,vat}))
  if(!lines.length)lines.push(make())
  render(back(old?(bill?'Facture ':'Devis ')+old.id:viaDocs?'Documents':'Fiche chantier',old?'manageDoc('+idx+','+k+')':viaDocs?"createPage('"+(bill?'facture':'devis')+"')":'sheet()')+title(old?'Modifier '+old.id:bill?'Nouvelle facture':'Nouveau devis',e(job.client+' · '+job.title))+
- '<form id="quote"><div class="grid"><div><div id="hints"></div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required min="'+afterDays(-3650)+'" max="'+afterDays(366)+'"')+input('Échéance','due',old?.due||afterDays(payDelay()),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
+ '<form id="quote"><div class="grid"><div><div id="hints"></div><section class="edit">'+(bill?'<b>Votre facture</b>'+input('Date de la prestation','done',old?.done||dateKey(),'date','required min="'+afterDays(-3650)+'" max="'+afterDays(366)+'"')+input('Échéance','due',old?.due||afterDays(payDelay()),'date','required'):'')+projectTerms(old,bill)+'<label>'+(bill?'Objet de la facture':'Prestation')+'<input required id="service" maxlength="160" value="'+e(old?.service||(!bill&&job.dims.length?catalog()[0].name:'Prestations'))+'"></label><label>Bibliothèque · prix indicatifs<select id="serviceChoice">'+priceOptions()+'</select></label>'+btn('Rechercher ou ajouter une prestation','pickPrice()','link pickPrice')+'<label class="check"><input type="checkbox" name="reverse" '+(old?.reverse?'checked':'')+'> Sous-traitance · autoliquidation de la TVA</label><small>'+(bill?'Sélectionnez un tarif ou saisissez la désignation et le prix ci-dessous.':'Les prix au m² s’appliquent aux surfaces relevées. Les autres prestations ajoutent une ligne.')+'</small></section><div id="lineList"></div>'+btn(icons[0]+'Ajouter une ligne','event.preventDefault();appendLine()','link')+discountBox(old)+'</div><div><section class="summary" id="amount"></section>'+(bill?'<button class="wide" value="final">'+icons[10]+'Créer la facture</button><button class="link" value="draft">Garder en brouillon</button><small>« Créer la facture » lui donne son numéro définitif, puis vous téléchargez le PDF. Vérifiez la TVA de chaque ligne.</small>':'<button class="wide">'+icons[10]+'Enregistrer le devis</button><small>Vérifiez la TVA de chaque ligne.</small>')+'</div></div></form>',viaDocs||old?3:1)
  function draw(){
  $('#lineList').innerHTML=lines.map((l,i)=>`<section class="edit lineEditor" data-index="${i}"><div class="row"><b>Ligne ${i+1}</b>${btn(icons[11],'event.preventDefault();dropLine('+i+')','plain')}</div>
  <label>Désignation<input data-key="name" placeholder="Ex. : pose de carrelage" maxlength="260" required value="${e(l.name)}"></label>
@@ -1581,7 +1585,7 @@ function quote(direct=false,k=-1,bill=false){
  }
  function recalc(){
  document.querySelectorAll('#lineList output').forEach((o,i)=>o.textContent=money(cents(lines[i]))+' HT')
- const reverse=$('#quote [name=reverse]').checked;$('#amount').innerHTML=totals({...amounts(lines,reverse),reverse})
+ const reverse=$('#quote [name=reverse]').checked;const made=amounts(lines,reverse,readDiscount());$('#amount').innerHTML=totals({...made,lines,reverse});showDiscount(made)
  }
  window.appendLine=()=>{lines.push(make());draw();$('#lineList').lastElementChild.querySelector('input').focus()}
  window.dropLine=i=>{const [gone]=lines.splice(i,1);draw();if(gone.name||gone.rate){const m=document.createElement('p');m.className='toast undoLine';m.setAttribute('role','status');m.innerHTML='Ligne supprimée <button type="button">Annuler</button>';document.body.append(m);const end=setTimeout(()=>m.remove(),7000);m.querySelector('button').onclick=()=>{clearTimeout(end);m.remove();if($('#lineList')){lines.splice(i,0,gone);draw();$('#quote').dispatchEvent(new Event('change'))}}}}
@@ -1592,7 +1596,7 @@ function quote(direct=false,k=-1,bill=false){
  if(key==='unit'&&l.qty==null)l.qty=area(l)
  recalc()
  }
- $('#quote [name=reverse]').onchange=recalc
+ $('#quote [name=reverse]').onchange=$('#remise8').oninput=$('#remise8').onchange=recalc
  $('#serviceChoice').onchange=ev=>{const x=library()[ev.target.value];if(x)usePrice(x)}
  window.usePrice=({name,rate,unit})=>{
  const x={name,rate,unit}
@@ -1609,8 +1613,10 @@ function quote(direct=false,k=-1,bill=false){
  $('#quote').addEventListener('input',()=>keepDraft(draftKey));$('#quote').addEventListener('change',()=>keepDraft(draftKey));$('#quote').addEventListener('click',ev=>{if(ev.target.closest('#lineList button,.link'))setTimeout(()=>keepDraft(draftKey))})
  $('#quote').onsubmit=ev=>{
  ev.preventDefault();if(!lines.length||lines.some(l=>!l.name.trim()||!(cents(l)>0)))return alert('Indiquez une désignation, une quantité et un prix pour chaque ligne.')
+ if(readDiscount()&&!amounts(lines,false,readDiscount()).discount)return alert('La remise doit rester inférieure au total HT.')
  const final=bill&&ev.submitter?.value!=='draft'
- const reverse=$('#quote [name=reverse]').checked,q={...old,uid:old?.uid||crypto.randomUUID(),reverse,client:job.client,address:job.address,...amounts(lines,reverse),lines:structuredClone(lines),service:$('#service').value,date:plainDate(dateKey()),validity:bill?undefined:Math.min(365,Math.max(1,Math.round(Number(ev.target.elements.validity?.value))||60)),id:old?.id||(bill?draftNumber():nextNumber(false)),status:'Brouillon'}
+ const reverse=$('#quote [name=reverse]').checked,q={...old,uid:old?.uid||crypto.randomUUID(),reverse,client:job.client,address:job.address,discount:null,...amounts(lines,reverse,readDiscount()),lines:structuredClone(lines),service:$('#service').value,date:plainDate(dateKey()),validity:bill?undefined:Math.min(365,Math.max(1,Math.round(Number(ev.target.elements.validity?.value))||60)),id:old?.id||(bill?draftNumber():nextNumber(false)),status:'Brouillon'}
+ if(!q.discount)delete q.discount
  for(const name of ['operation','orderNumber','startDate','duration','fees','waste'])q[name]=ev.target.elements[name]?.value.trim()||''
  Object.assign(q,{buyerSiren:job.buyerSiren||'',billingAddress:job.billingAddress||'',customerType:job.customerType||'',clientVat:job.vatId||''})
  if(bill)Object.assign(q,{invoice:true,draft:true,kind:'directe',due:$('#quote [name=due]').value,done:$('#quote [name=done]').value})
@@ -1751,7 +1757,7 @@ setupSW()
 loadSpace().catch(err=>{main.textContent='Ouverture impossible · '+err.message})
 
 
-function helpCarneteo(){popup('Aide et mentions légales','<p>Une question, un souci ? Écrivez-nous, nous répondons sous 48 heures ouvrées.</p><p><a href="mailto:contact@mrdigitalsolutions.fr">contact@mrdigitalsolutions.fr</a></p>'+'<div class="moreList">'+bubble('Conditions générales de vente','Prix, engagement et résiliation','useTerms()',SI.doc)+bubble('Confidentialité','Vos données et leur protection','privacy()',SI.lock)+bubble('Mentions légales','Éditeur et hébergement','legal()',SI.info)+'</div>')}
+function helpCarneteo(){popup('Aide et mentions légales','<p>Une question, un souci ? Écrivez-nous, nous répondons sous 48 heures ouvrées.</p><p><a href="mailto:contact@mrdigitalsolutions.fr">contact@mrdigitalsolutions.fr</a></p>'+'<div class="moreList">'+bubble('Nouveautés','Les dernières mises à jour','allNews()',SI.chat)+bubble('Conditions générales de vente','Prix, engagement et résiliation','useTerms()',SI.doc)+bubble('Confidentialité','Vos données et leur protection','privacy()',SI.lock)+bubble('Mentions légales','Éditeur et hébergement','legal()',SI.info)+'</div>')}
 
 // Bulles des menus et des Paramètres : une icône, un titre, une explication.
 const SI={logo:'<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
@@ -1911,7 +1917,7 @@ function taxedInFranchise(i,k){
  const j=jobs[i],q=j.docs[k],from=j.docs.findIndex(d=>!d.invoice&&d.uid===q.quote),base=from<0?q:j.docs[from]
  popup('Ce document compte de la TVA','<p>Vous êtes en franchise de TVA, mais '+(from<0?'cette facture':'le devis '+e(base.id))+' compte '+money(base.tax)+' de TVA. '+(from<0?'Le brouillon peut passer à 0 % : le total devient '+money(base.ht)+'.':'Préparez un nouveau devis à 0 %, de '+money(base.ht)+' au lieu de '+money(base.total)+', et faites-le accepter par votre client.')+'</p>'+(from<0?btn('Passer le brouillon à 0 %','untaxed('+i+','+k+')','wide'):btn('Créer le devis sans TVA','duplicateDoc('+i+','+from+')','wide'))+btn('Voir mes paramètres','settings()','link'))
 }
-const noTax=q=>{q.lines=q.lines.map(l=>({...l,vat:0}));delete q.rate;Object.assign(q,amounts(q.lines,q.reverse))}
+const noTax=q=>{q.lines=q.lines.map(l=>({...l,vat:0}));delete q.rate;Object.assign(q,amounts(q.lines,q.reverse,q.discount))}
 function untaxed(i,k){const uid=jobs[i].docs[k].uid;save(()=>noTax(jobs[i].docs[k]),()=>openDoc(uid))}
 const reopenable=q=>q.status==='Accepté'&&!q.sign&&!q.ref&&!jobs.some(j=>billsOf(j,q).length)
 // Un devis ou une facture en cours de saisie est gardé sur cet appareil jusqu'à l'enregistrement.
@@ -1985,3 +1991,40 @@ const knownClient=name=>{const k=plainText(name).replace(/\s+/g,' ').trim();retu
 const clientList=()=>'<datalist id="clientNames">'+[...new Set(jobs.map(j=>j.client))].map(c=>'<option value="'+e(c)+'"></option>').join('')+'</datalist>'
 const phoneRule='pattern="[0-9+\\(\\) .\\/\\-]{6,25}" title="Des chiffres, avec ou sans espaces"'
 const undoable=new Set()
+
+// ---- Remise sur devis et factures directes ----
+const discountLabel=(d,q)=>(q?.kind==="solde"?"Remise du devis":"Remise")+(d.type==='pct'?' '+num(d.value)+' %':'')
+function readDiscount(){
+ const f=$('#quote'),value=Math.round(Number(String(f.elements.remise.value).replace(',','.'))*100)/100
+ return value>0?{type:f.elements.remiseType.value==='eur'?'eur':'pct',value}:null
+}
+function discountBox(q){
+ const d=q&&Core.discountOf(q)
+ return '<section class="edit" id="remise8"><b>Remise <small>(facultatif)</small></b><div class="pair"><label>Valeur<input name="remise" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" value="'+(d?d.value:'')+'"></label><label>En<select name="remiseType"><option value="pct">% du total HT</option><option value="eur" '+(d?.type==='eur'?'selected':'')+'>€ hors taxes</option></select></label></div><output role="status"></output></section>'
+}
+function showDiscount(made){
+ const wanted=readDiscount(),out=$('#remise8 output')
+ out.textContent=!wanted?'':made.discount?'− '+money(made.discount.amount)+' HT, déduits avant la TVA':'Remise trop élevée : elle doit rester inférieure au total HT.'
+}
+
+// ---- Bulle des nouveautés ----
+// La plus récente en premier. « at » : les comptes créés après cette date ne la voient pas.
+const NEWS=[{id:'2026-12-25',at:Date.UTC(2026,11,25,16),title:'Mise à jour du 25 décembre 2026',short:'Remise sur les devis, avant / après à vos couleurs, synchronisation plus sûre.',items:[
+ ['Remise sur les devis','En % ou en euros, sur un devis ou une facture directe. Elle apparaît sur le PDF.'],
+ ['Avant / après à vos couleurs','Votre logo, votre couleur, format carré ou vertical, prêt à publier.'],
+ ['Synchronisation','Ce que vous notez sur le téléphone part bien vers l’ordinateur, même après une coupure de réseau.'],
+ ['Rien ne se perd','Un devis commencé est retrouvé. Pour une note, des cotes ou un dessin, une question s’affiche avant de quitter.'],
+ ['Vos coordonnées sur les documents','Nom, métier, téléphone et e-mail se règlent dans Paramètres › Mes informations.'],
+ ['Délais à votre main','Validité des devis et délai de paiement dans Paramètres › Assurance et règlement.'],
+ ['Devis accepté','Il garde les informations du jour de l’accord, même si vos paramètres changent.'],
+ ['Finances','Reliez un encaissement à sa facture et exportez les factures de l’année.'],
+ ['Chantiers','Plusieurs photos à la fois, suppression annulable, heures et achats corrigibles.']]}]
+function newsSeen(){try{localStorage.ctNews=NEWS[0].id}catch{}$('.news8')?.remove()}
+function allNews(){newsSeen();popup('Nouveautés',NEWS.map(n=>'<p><b>'+n.title+'</b></p><ul class="newsList">'+n.items.map(([t,x])=>'<li><b>'+t+'</b><span>'+x+'</span></li>').join('')+'</ul>').join('')+btn('J’ai compris','dialog.close()','wide'))}
+function showNews(){
+ const n=NEWS[0],trial=state?.access?.trial
+ if($('.news8')||!state||state.demo||localStorage.ctNews===n.id||trial&&trial-30*864e5>n.at)return
+ const box=document.createElement('aside');box.className='news8';box.setAttribute('role','status')
+ box.innerHTML='<div class="row"><b>Carnetéo a été mis à jour</b><button type="button" class="plain" aria-label="Fermer" onclick="newsSeen()">'+icons[8]+'</button></div><p>'+n.short+'</p><button type="button" class="newsGo" onclick="allNews()">Voir les nouveautés</button>'
+ document.body.append(box)
+}

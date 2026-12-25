@@ -16,13 +16,24 @@ const copy=v=>v===undefined?undefined:structuredClone(v)
 const area=d=>Math.round(d.l*100)*Math.round(d.w*100)/10000
 const cents=d=>round(Math.round((d.qty??area(d))*10000)*Math.round(d.rate*100)/10000)
 const taxOf=(base,rate)=>round(base*Math.round(rate*10)/1000)
-function amounts(lines,reverse=false){
+// Remise en centimes, ou 0 si elle est absente ou atteint le total.
+function discountAmount(gross,d){
+ const v=Number(d?.value);if(!(v>0)||!['pct','eur'].includes(d.type))return 0
+ const a=d.type==='pct'?round(gross*v/100):round(v*100)
+ return a<gross?a:0
+}
+function amounts(lines,reverse=false,discount=null){
  const groups=new Map()
  for(const d of lines){const r=reverse?0:Number(d.vat);groups.set(r,(groups.get(r)||0)+cents(d))}
+ const gross=sum([...groups.values()]),off=discountAmount(gross,discount)
+ // La remise est répartie au centime entre les taux de TVA, selon leur part.
+ if(off){let seen=0,given=0;for(const [r,base] of groups){seen+=base;const upTo=round(off*seen/gross);groups.set(r,base-(upTo-given));given=upTo}}
  const taxes=[...groups].map(([rate,base])=>({rate,base,value:taxOf(base,rate)})).sort((a,b)=>a.rate-b.rate)
  const ht=sum(taxes.map(t=>t.base)),tax=sum(taxes.map(t=>t.value))
- return {ht,taxes,tax,total:ht+tax}
+ return {ht,taxes,tax,total:ht+tax,...(off?{discount:{type:discount.type,value:Number(discount.value),amount:off}}:{})}
 }
+// Remise d'un document, seulement si ses lignes et son total s'accordent.
+const discountOf=q=>q?.discount?.amount>0&&sum((q.lines||[]).map(cents))-q.discount.amount===q.ht?q.discount:null
 const taxesOf=q=>q.taxes||[{rate:Number(q.rate||0),base:q.ht,value:q.tax}]
 
 // ---------- Facturation ----------
@@ -111,12 +122,15 @@ function build(j,doc){
   }
   if(full)lines.push(...copy(quote.lines).map(l=>({...l,vat:quote.reverse?0:Number(l.vat??quote.rate??0)})))
   if(doc.kind!=='acompte')for(const d of before)for(const t of taxesOf(d))lines.push(line((d.kind==='avoir'?'Reprise avoir ':'Déduction facture ')+d.id,t.rate,-t.base))
-  const r=finish(lines,taxes)
+  const r=finish(lines,taxes),off=full&&discountOf(quote)
+  if(off)r.discount=copy(off)
   if(!(r.total>0))fail(doc.kind==='situation'?'Cet avancement est déjà facturé. Indiquez un pourcentage cumulé plus élevé.':'Ce devis est déjà entièrement facturé.')
   return r
  }
  if(!Array.isArray(doc.lines)||!doc.lines.length||doc.lines.some(l=>!String(l.name||'').trim()||!(cents(l)>0)||!Number.isFinite(cents(l))||!doc.reverse&&![0,5.5,10,20].includes(Number(l.vat))))fail('Vérifiez les lignes de la facture.')
- return {lines:copy(doc.lines),...amounts(doc.lines,doc.reverse)}
+ const made=amounts(doc.lines,doc.reverse,doc.discount)
+ if(doc.discount&&!made.discount)fail('La remise doit rester inférieure au total HT.')
+ return {lines:copy(doc.lines),...made}
 }
 const retentionOf=(total,rate)=>{rate=Number(rate)||0;return rate>0&&rate<=5&&total>0?{rate,amount:round(total*rate/100)}:null}
 
@@ -261,6 +275,6 @@ function arrange(local,remote){
   return r
  })
 }
-return {receipt,cancelOf,canCancel,sum,round,same,area,cents,amounts,taxesOf,issued,KINDS,credits,linked,paidOn,held,netOf,left,progress,build,retentionOf,stamp,diff,apply,arrange,nextId,digest}
+return {receipt,cancelOf,canCancel,sum,round,same,area,cents,amounts,discountOf,taxesOf,issued,KINDS,credits,linked,paidOn,held,netOf,left,progress,build,retentionOf,stamp,diff,apply,arrange,nextId,digest}
 })()
 if(typeof module!=='undefined')module.exports=Core
